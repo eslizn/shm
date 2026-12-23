@@ -1,97 +1,326 @@
-# Go Shared Memory Library (shm)
+# Go Shared Memory (`shm`)
 
-A cross-platform Go library for creating and managing shared memory objects.
+简体中文 | [English](README.en.md)
 
-## Features
+面向 Go 1.23+ 的跨平台共享内存库，提供安全的句柄式内存映射、类型化 POD 共享对象、高性能无锁环形队列，以及零后台心跳协程的**跨容器/跨进程崩溃自动恢复**能力。除 `golang.org/x/sys` 外无其他第三方运行时依赖。
 
-- Cross-platform support (Linux, Unix, Windows)
+## 核心特性
 
-## Installation
+- **跨平台行为一致**：完整适配 **Linux、macOS、Windows、FreeBSD**，六大架构目标（`linux/amd64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`、`freebsd/amd64`）`go vet` 与 `go build` 零错误零警告。
+- **安全的句柄式 API（`Region` & `Object[T]`）**：
+  - `Close()` 基于 `atomic.Bool` 幂等关闭，即使 `Flush()` 失败也确保解除映射并释放锁与文件描述符；
+  - `Reset()` 原地零分配清零（`clear`），避免大对象在 Go 堆上整块拷贝；
+  - `Sizeof[T]()` 直接返回 `reflect.TypeFor[T]().Size()`，完全对齐编译器内存布局（含尾部零尺寸字段填充）；
+  - 跨进程结构布局哈希 `TypeHash[T]()`，允许独立编译的二进制进程共享同构结构体，同时拦截同尺寸异字段错挂。
+- **高性能无锁环形队列**：
+  - **`Ring[T]`**：定长泛型 POD 队列，支持 `ModeSPSC`（Wait-Free + 本地游标缓存）、`ModeSPSC` + `WithOverwrite(true)`（62 位单调状态机，无撕裂读且 `-race` 洁净）与 `ModeMPMC`（2x 步进 Vyukov 队列，支持安全 `Cancel()` 与单 CAS 批量预留）。
+  - **`ByteRing`**：统一 `bufferBytes` 入参语义的字节消息队列，仅切换 `WithMode` 即可在 `ModeSPSC`（8B 对齐变长帧）、`ModeSPSC` + `WithOverwrite(true)`（固定槽位 ABA 免疫）、`ModeMPSC`（Aeron 风格 16B 对齐变长帧，支持 `CommitLen` 与 `FrameSkipped`）和 `ModeMPMC`（运行时定长槽位 2x Vyukov）之间无缝切换。
+- **跨容器 / 跨进程崩溃自动恢复**：
+  - 基于**内核字节范围活体锁**（锁偏移置于 EOF 之外 `1<<50`），零后台心跳协程、零热路径额外开销、零 GC/CPU 节流误判；
+  - 进程因 `SIGKILL` / OOM / `TerminateProcess` 崩溃时，OS 内核瞬间释放锁；同时支持**冷重启修复**（Byte `1` 全局哨兵锁证明 0 存活对端，100% 保留已提交未消费数据）与**在线无锁热恢复**。
+- **热接管与自动发现**：`AttachRing[T]` / `AttachByteRing` 通过纯 `encoding/binary` 解析 128B CL0 元数据与 CRC32 校验，自动发现容量、模式、标志与 `MaxWorkers`。
+
+## 安装
+
+要求 **Go 1.23+**。
 
 ```bash
 go get github.com/eslizn/shm
 ```
 
-## Quick Start
+## 快速上手
+
+### 1. 共享 POD 对象（`Object[T]`）
 
 ```go
 package main
 
 import (
 	"fmt"
+
 	"github.com/eslizn/shm"
 )
 
-type Data struct {
-	Value int
+type Config struct {
+	Version int
+	Enabled bool
 }
 
 func main() {
-	// Create a new shared memory object
-	obj, err := shm.New[Data]()
+	obj, err := shm.New[Config](shm.WithName("app-config"))
 	if err != nil {
 		panic(err)
 	}
 	defer obj.Close()
 
-	// Access the shared data
-	obj.Value = 42
-	fmt.Println("Value:", obj.Value)
+	obj.Data().Version = 2
+	obj.Data().Enabled = true
+	fmt.Println("Config:", *obj.Data())
 
-	// Reset the memory to zero values
-	shm.Memset(obj)
+	// 可选：同步刷盘与零分配清零
+	if err := obj.Flush(); err != nil {
+		panic(err)
+	}
+	if err := obj.Reset(); err != nil {
+		panic(err)
+	}
+}
+```
+
+### 2. 定长泛型无锁队列（`Ring[T]`）
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/eslizn/shm"
+)
+
+func main() {
+	q, err := shm.NewRing[uint64](1024,
+		shm.WithName("events"),
+		shm.WithMode(shm.ModeMPMC),
+		shm.WithPaddedSlots(true),
+	)
+	if err != nil {
+		panic(err)
+	}
+	defer q.Close()
+
+	ctx := context.Background()
+	if err := q.Push(ctx, 42); err != nil {
+		panic(err)
+	}
+
+	// 另一进程可直接 AttachRing 自动发现容量、模式与选项
+	consumer, err := shm.AttachRing[uint64](shm.WithName("events"))
+	if err != nil {
+		panic(err)
+	}
+	defer consumer.Close()
+
+	v, err := consumer.Pop(ctx)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("Received:", v)
+}
+```
+
+### 3. 字节消息队列（`ByteRing`）
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/eslizn/shm"
+)
+
+func main() {
+	br, err := shm.NewByteRing(1<<20,
+		shm.WithName("messages"),
+		shm.WithMode(shm.ModeMPSC), // 仅改此选项即可切换 ModeSPSC / ModeMPSC / ModeMPMC
+	)
+	if err != nil {
+		panic(err)
+	}
+	defer br.Close()
+
+	// 零拷贝预留 + CommitLen（按实际写入长度提交）
+	wr, err := br.TryReserve(128)
+	if err != nil {
+		panic(err)
+	}
+	n := copy(wr.Bytes(), "hello shm")
+	if err := wr.CommitLen(n); err != nil {
+		panic(err)
+	}
+
+	// 零堆分配批量消费
+	_, err = br.TryConsumeBatch(32, func(msg []byte) bool {
+		fmt.Println("Consumed:", string(msg))
+		return true // 返回 false 可在释放当前消息后提前终止
+	})
 	if err != nil {
 		panic(err)
 	}
 }
 ```
 
-## API Reference
-
-### `func New[T any](opts ...Option) (*T, error)`
-
-Creates or opens a shared memory object of type T.
-
-Options:
-- `WithName(name string)` - Specifies a custom name for the shared memory mapping file
-- `WithFinder(finder Finder)` - Specifies a custom file finder
-
-### `func Memset[T any](p *T)`
-
-Resets the shared memory object to its zero value.
-
-### `func Close[T any](p *T) error`
-
-Releases the shared memory object.
-
-### `func Sizeof(in any) (int, error)`
-
-Returns the size in bytes of type T.
-
-## Platform Support
-
-- **Linux**: Uses `/dev/shm` directory
-- **Unix**: Uses system temp directory
-- **Windows**: Uses Windows file mapping API
-
-## Configuration
-
-You can customize the shared memory location:
+### 4. 跨进程挂载与崩溃自动恢复
 
 ```go
-// Custom name
-obj, err := shm.New[Data](shm.WithName("my-shared-data"))
+package main
 
-// Custom finder
-finder := func(name string) string {
-    return filepath.Join("/custom/path", name)
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/eslizn/shm"
+)
+
+func main() {
+	q, err := shm.NewRing[uint64](64,
+		shm.WithName("ipc-jobs"),
+		shm.WithMode(shm.ModeMPMC),
+		shm.WithAutoRecover(true), // 默认已开启
+		shm.WithRecoveryConfig(shm.RecoveryConfig{
+			CheckThreshold: 64,
+			StallTimeout:   5 * time.Second,
+			MaxWorkers:     128,
+		}),
+	)
+	if err != nil {
+		panic(err)
+	}
+	defer q.Close()
+
+	// 某生产/消费进程在 Reserve/Peek 中途被 SIGKILL 后：
+	// - 存活对端连续卡滞达到 CheckThreshold 会自动探测内核锁并无锁 CAS 恢复；
+	// - 也可显式调用 q.Recover() 立即扫描修复；
+	// - 所有进程退出后重启挂载，Byte 1 全局哨兵锁会在 0ms 内触发冷重启修复并保留全部已提交数据。
+	repaired, err := q.Recover()
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	_ = q.Push(ctx, 100)
+	fmt.Printf("repaired=%d stats=%+v\n", repaired, q.Stats())
 }
-obj, err := shm.New[Data](shm.WithFinder(finder))
 ```
 
-## Contributing
+## 队列模式选型指南
 
-Contributions are welcome! Please open an issue or submit a pull request.
+| 队列与模式 | 底层布局 | 并发模型 | Overwrite | 单条上限 `MaxMessageSize()` | `Stats().Len` / `Cap` 语义 |
+|---|---|---|---|---|---|
+| `Ring[T]` + `ModeSPSC`（默认） | 连续 `[cap]T` | Wait-Free，1P1C | 否 | `unsafe.Sizeof(T)` | **元素/槽位数** |
+| `Ring[T]` + `ModeSPSC` + `WithOverwrite(true)` | 62 位单调 `seq` + `owner` 槽 | Lock-Free，1P1C | 是 | `unsafe.Sizeof(T)` | **元素/槽位数** |
+| `Ring[T]` + `ModeMPMC` | 2x 步进 Vyukov 槽 | Lock-Free，MPMC | 否 | `unsafe.Sizeof(T)` | **元素/槽位数** |
+| `ByteRing` + `ModeSPSC`（默认） | 8B 对齐变长帧 | Wait-Free，1P1C | 否 | `cap/2 - 8` | **字节数** |
+| `ByteRing` + `ModeSPSC` + `WithOverwrite(true)` | 固定槽位 62 位状态机 | Lock-Free，1P1C | 是 | `WithMaxMessageSize`（默认 4096） | **槽位数** |
+| `ByteRing` + `ModeMPSC` | Aeron 风格 16B 对齐变长帧 | Lock-Free，MPSC | 否 | `cap/2 - 16`（上限 `256MB-16`） | **字节数** |
+| `ByteRing` + `ModeMPMC` | 固定槽位 2x Vyukov | Lock-Free，MPMC | 否 | `WithMaxMessageSize`（默认 4096） | **槽位数** |
+
+> `ModeSPSC` 为保持极致延迟不加跨进程写锁，调用方须确保同一时刻仅有 1 个生产者写、1 个消费者读；存在多写或多读时请使用 `ModeMPSC` 或 `ModeMPMC`。
+
+## API 速查
+
+### 底层映射与类型工具
+
+- `OpenRegion(size int64, opts ...Option) (*Region, error)`：`Bytes()`、`Size()`、`Path()`、`Created()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
+- `Remove(name string, opts ...Option) error`：删除底层共享内存文件
+- `New[T any](opts ...Option) (*Object[T], error)`：`Data()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`、`Created()`、`Size()`、`Path()`、`Region()`
+- `ValidateType[T any]() error` / `Sizeof[T any]() (int, error)` / `TypeHash[T any]() uint64`
+
+### 环形无锁队列
+
+- **`Ring[T]`**：`NewRing[T](capacity, opts...)`、`AttachRing[T](opts...)`、`TryPush`、`TryPop`、`Push(ctx, v)`、`Pop(ctx)`、`TryPushBatch`、`TryPopBatch`、`TryReserve`、`Reserve(ctx)`、`TryPeek`、`Peek(ctx)`、`Recover()`、`Stats()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
+  - 零拷贝值句柄：`WriteSlot[T]`（`Valid()`、`Value()`、`Commit()`、`Cancel()`）、`ReadSlot[T]`（`Valid()`、`Value()`、`Release()`）—— 24B 值句柄零堆分配，创建后请勿值拷贝，跨函数请传指针
+- **`ByteRing`**：`NewByteRing(bufferBytes, opts...)`、`AttachByteRing(opts...)`、`MaxMessageSize()`、`TryPush`、`Push(ctx, msg)`、`TryPushBatch`、`TryPop(dst)`、`Pop(ctx, dst)`、`TryPopAlloc()`、`PopAlloc(ctx)`、`TryPopBatch(maxCount)`、`TryConsumeBatch(maxCount, fn)`、`TryReserve(size)`、`Reserve(ctx, size)`、`TryPeek()`、`Peek(ctx)`、`Recover()`、`Stats()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
+  - 零拷贝值句柄：`WriteReservation`（`Valid()`、`Bytes()`、`Commit()`、`CommitLen(n)`、`Cancel()`）、`ReadView`（`Valid()`、`Bytes()`、`Release()`）—— 40B 值句柄零堆分配（三下标切片 `cap == len`），创建后请勿值拷贝，跨函数请传指针
+
+### Option 选项
+
+| 选项 | 适用范围 | 默认值 | 说明 |
+|---|---|---|---|
+| `WithName(name)` | 通用 | 类型名（具名 `T`） | 共享内存逻辑名称（匿名类型 / `Region` / `ByteRing` 必填） |
+| `WithFinder(fn)` | 通用 | 平台默认路径 | 自定义路径映射函数（传入 `nil` 返回错误） |
+| `WithForce(bool)` | 通用 | `false` | 尺寸/头/布局不匹配或损坏时强制清零重建（完全匹配时保留数据） |
+| `WithPerm(mode)` | 通用 | `0600` | Unix 文件权限；显式指定且新建时自动补 `fchmod` 避开 `umask` |
+| `WithSyncOnClose(bool)` | 通用 | `false` | `Close()` 时是否强制同步刷盘 |
+| `WithPreallocate(bool)` | 通用 | Linux `true` | Linux 创建/扩容时调用 `fallocate` 预分配（不支持的 FS 自动降级） |
+| `WithCreateOnly(bool)` | 通用 | `false` | 仅新建，已存在返回 `ErrAlreadyExists` |
+| `WithOpenOnly(bool)` | 通用 | `false` | 仅挂载已有文件，不存在返回 `ErrNotFound` |
+| `WithReadOnly(bool)` | 仅 `Region`/`Object` | `false` | 只读映射，写/Reset/Flush 返回 `ErrReadOnly` |
+| `WithMode(mode)` | 仅队列 | `ModeSPSC` | 并发模式：`ModeSPSC`、`ModeMPSC`（仅 `ByteRing`）、`ModeMPMC` |
+| `WithOverwrite(bool)` | 仅队列 | `false` | 队满覆写最旧数据（仅 `ModeSPSC` 支持） |
+| `WithMaxMessageSize(n)` | 仅队列 | 固定槽 `4096` / 变长自动 | `ByteRing` 单条消息载荷上限 |
+| `WithSlotCount(n)` | 仅队列 | 自动折算 | 固定槽位 `ByteRing` 显式覆盖槽位数（2 的幂 ≥ 2） |
+| `WithPaddedSlots(bool)` | 仅队列 | `false` | 槽位按 128B 缓存行对齐，缓解多核伪共享 |
+| `WithBackoff(cfg)` | 仅队列 | `32/16/50µs/1ms` | 三阶段自适应退避（Spin → `Gosched` → 指数 Timer + `ctx`） |
+| `WithAutoRecover(bool)` | 仅队列 | `true` | 是否开启基于内核字节范围活体锁的崩溃自动恢复 |
+| `WithRecoveryConfig(cfg)` | 仅队列 | `64 / 5s / 128` | `CheckThreshold`、`StallTimeout`、`MaxWorkers`（`Attach*` 传 `0` 自动继承） |
+
+### 常见错误码（17 个 Sentinel Errors）
+
+| 错误 | 触发说明 |
+|---|---|
+| `ErrInvalidType` | `T` 包含指针/引用类型或为零尺寸类型 |
+| `ErrInvalidSize` | 尺寸 ≤ 0、容量非 2 的幂或过小、选项冲突、32 位溢出、大小不匹配（`!force`）、`CommitLen` 越界（保留原预留） |
+| `ErrSystemCall` | 底层 OS 系统调用失败包装 |
+| `ErrClosed` | 操作已关闭的句柄 |
+| `ErrReadOnly` | 对只读映射执行写、`Reset` 或 `Flush` |
+| `ErrAlreadyExists` | `WithCreateOnly(true)` 且目标已存在 |
+| `ErrNotFound` | `WithOpenOnly(true)` / `Attach*` 且目标不存在 |
+| `ErrCorrupted` | Header 魔数、版本、字节序、`State`、偏移或 CRC32 异常 |
+| `ErrLayoutMismatch` | 队列模式、标志、`MaxWorkers`、容量、槽参数或 `TypeHash` 冲突 |
+| `ErrFull` / `ErrEmpty` | 非阻塞写满 / 读空 |
+| `ErrSlotPinned` | SPSC Overwrite 模式下最旧槽位被存活消费端 `Peek` 钉住 |
+| `ErrMessageTooLarge` | `ByteRing` 写入或预留长度超过 `MaxMessageSize()` |
+| `ErrBufferTooSmall` | `ByteRing.TryPop(dst)` 缓冲区不足（SPSC/MPSC/Overwrite 下不消耗消息） |
+| `ErrAlreadyReserved` / `ErrAlreadyPinned` | SPSC 句柄存在未提交预留或未释放借用 |
+| `ErrTooManyWorkers` | 并发挂载活跃句柄已占满全部 `MaxWorkers` 个活体锁槽位 |
+
+## 跨平台支持矩阵
+
+| 维度 | Linux | macOS | Windows | FreeBSD |
+|---|---|---|---|---|
+| 默认路径 | `/dev/shm`（不可写降级 `os.TempDir()`） | `os.TempDir()` | `os.TempDir()` | `os.TempDir()` |
+| 空间预分配 | `fallocate`（不支持 FS 自动降级） | `ftruncate` | `SetFilePointer` + `SetEndOfFile`（64 位） | `ftruncate` |
+| 字节范围活体锁 | `F_OFD_SETLK` / `F_OFD_GETLK`（`EINVAL` 降级 `F_SETLK`） | `inodeLockTable` + POSIX `F_SETLK` / `F_GETLK` | `LockFileEx` / `UnlockFileEx` | `inodeLockTable` + POSIX `F_SETLK` |
+| 显式 `Flush()` | `msync(MS_SYNC)` | `msync(MS_SYNC)` | `FlushViewOfFile` + `FlushFileBuffers` | `msync(MS_SYNC)` |
+| 文件权限与句柄 | `O_CLOEXEC` + 默认 `0600` + `fchmod` | `O_CLOEXEC` + 默认 `0600` + `fchmod` | `UTF16PtrFromString` + `FILE_SHARE_DELETE` | `O_CLOEXEC` + 默认 `0600` + `fchmod` |
+| 缓存行对齐 | 128B | 128B（匹配 Apple Silicon） | 128B | 128B |
+
+## 性能基准
+
+测试环境：`linux/amd64`（`Intel(R) Xeon(R) CPU @ 2.30GHz`），命令 `go test -bench=. -benchmem -benchtime=200ms -run=^$ ./...`：
+
+| Benchmark | ns/op | B/op | allocs/op |
+|---|---:|---:|---:|
+| `BenchmarkObjectReset` | 9.881 | 0 | 0 |
+| `BenchmarkRingSPSCNormalSingle` | 29.83 | 0 | 0 |
+| `BenchmarkRingSPSCNormalBatch`（32 条） | 54.52 | 0 | 0 |
+| `BenchmarkRingSPSCOverwrite` | 87.63 | 0 | 0 |
+| `BenchmarkRingMPMCSingle` | 84.77 | 0 | 0 |
+| `BenchmarkRingMPMCPadded` | 82.85 | 0 | 0 |
+| `BenchmarkRingMPMCBatch`（32 条） | 1643 | 0 | 0 |
+| `BenchmarkByteRingSPSCPushPop`（64B） | 46.68 | 0 | 0 |
+| `BenchmarkByteRingSPSCConsumeBatch`（16×64B） | 558.9 | 0 | 0 |
+| `BenchmarkByteRingMPSCPushPop`（64B） | 97.43 | 0 | 0 |
+| `BenchmarkByteRingMPMCPushPop`（64B） | 105.3 | 0 | 0 |
+| `BenchmarkRingSPSCNormalZeroCopy`（`Reserve`+`Peek`） | 34.99 | 0 | 0 |
+| `BenchmarkRingMPMCZeroCopy`（`Reserve`+`Peek`） | 94.45 | 0 | 0 |
+| `BenchmarkByteRingSPSCZeroCopy`（`Reserve`+`Peek`） | 85.09 | 0 | 0 |
+| `BenchmarkByteRingMPSCZeroCopy`（`Reserve`+`Peek`） | 166.1 | 0 | 0 |
+| `BenchmarkByteRingMPMCZeroCopy`（`Reserve`+`Peek`） | 172.5 | 0 | 0 |
+
+> 注：所有热路径——包括单条读写、批量读写、`TryConsumeBatch`、`Object.Reset` 以及全模式零拷贝句柄 `TryReserve`/`TryPeek`——均为 **0 B/op、0 allocs/op**。
+
+## 跨进程与容器运维注意事项
+
+1. **`Close()` 与 `Unlink()` 分离**：`Close()` 仅解除当前进程映射并释放自身活体锁，数据保留供其他进程读写或热接管。请仅在全部参与进程退出后调用 `Unlink()` / `Remove()`，以免引发 inode 脑裂；Windows 上还需全员 `Close()` 后才允许以同名重建。
+2. **禁止热期 `WithForce(true)` 缩容**：仍有进程映射旧尺寸时强行缩容截断文件会在 Unix 上导致对端触发 `SIGBUS`。
+3. **Docker / K8s `/dev/shm` 容量陷阱**：容器默认 `/dev/shm` 仅 64MB。Linux 默认开启 `WithPreallocate(true)`（`fallocate`），空间不足会在启动期直接返回 `ENOSPC` 而非运行时触发延迟 `SIGBUS`。
+4. **跨容器共享**：需共享 IPC 命名空间（`--ipc=container:...`）或通过 `WithFinder` 指向共同挂载的 `emptyDir(medium: Memory)` 目录。
+5. **跨 OS 用户共享**：Unix 默认权限 `0600`；跨用户/同组协作时显式传 `WithPerm(0660)`（创建时自动 `fchmod` 绕开 `umask`）。
+6. **跨语言与 32/64 位混部**：推荐使用 `ByteRing`（固定位宽头 + 字节序魔数校验）。
+
+## 开发与测试
+
+```bash
+make test   # 运行全量单元测试、-race 并发压测、多进程 IPC 与真实 SIGKILL 崩溃恢复测试
+make vet    # 在 linux/darwin(amd64+arm64)/windows(amd64+arm64)/freebsd 上执行 go vet & go build
+make bench  # 运行性能与内存分配基准测试
+```
+
+完整架构评审、二进制布局、并发证明与崩溃恢复设计见 [`docs/design.md`](docs/design.md)。
 
 ## License
 
