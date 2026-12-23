@@ -27,26 +27,26 @@ type testPODChild struct {
 }
 
 type testPOD struct {
-	IntVal     int
-	UintVal    uint
-	I8         int8
-	I16        int16
-	I32        int32
-	I64        int64
-	U8         uint8
-	U16        uint16
-	U32        uint32
-	U64        uint64
-	F32        float32
-	F64        float64
-	C64        complex64
-	C128       complex128
-	Flag       bool
-	Counter    atomic.Uint64
-	ArrayInt   [8]int64
-	Children   [4]testPODChild
-	Bytes      [32]byte
-	Trailing0  struct{} // Forces Go trailing zero-sized field padding check.
+	IntVal    int
+	UintVal   uint
+	I8        int8
+	I16       int16
+	I32       int32
+	I64       int64
+	U8        uint8
+	U16       uint16
+	U32       uint32
+	U64       uint64
+	F32       float32
+	F64       float64
+	C64       complex64
+	C128      complex128
+	Flag      bool
+	Counter   atomic.Uint64
+	ArrayInt  [8]int64
+	Children  [4]testPODChild
+	Bytes     [32]byte
+	Trailing0 struct{} // Forces Go trailing zero-sized field padding check.
 }
 
 type trailingZeroStruct struct {

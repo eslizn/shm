@@ -1,12 +1,15 @@
 # Go Shared Memory (`shm`)
 
+[![CI](https://github.com/eslizn/shm/actions/workflows/ci.yml/badge.svg)](https://github.com/eslizn/shm/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/eslizn/shm.svg)](https://pkg.go.dev/github.com/eslizn/shm)
+
 简体中文 | [English](README.en.md)
 
 面向 Go 1.23+ 的跨平台共享内存库，提供安全的句柄式内存映射、类型化 POD 共享对象、高性能无锁环形队列，以及零后台心跳协程的**跨容器/跨进程崩溃自动恢复**能力。除 `golang.org/x/sys` 外无其他第三方运行时依赖。
 
 ## 核心特性
 
-- **跨平台行为一致**：完整适配 **Linux、macOS、Windows、FreeBSD**，六大架构目标（`linux/amd64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`、`freebsd/amd64`）`go vet` 与 `go build` 零错误零警告。
+- **跨平台行为一致**：完整适配 **Linux、macOS、Windows、FreeBSD**，七大架构目标（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`、`freebsd/amd64`）`go vet` 与 `go build` 零错误零警告。
 - **安全的句柄式 API（`Region` & `Object[T]`）**：
   - `Close()` 基于 `atomic.Bool` 幂等关闭，即使 `Flush()` 失败也确保解除映射并释放锁与文件描述符；
   - `Reset()` 原地零分配清零（`clear`），避免大对象在 Go 堆上整块拷贝；

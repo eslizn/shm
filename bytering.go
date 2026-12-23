@@ -188,7 +188,7 @@ func floorPowerOfTwo(v uint64) uint64 {
 		return 0
 	}
 	p := uint64(1)
-	for (p << 1) != 0 && (p << 1) <= v {
+	for (p<<1) != 0 && (p<<1) <= v {
 		p <<= 1
 	}
 	return p

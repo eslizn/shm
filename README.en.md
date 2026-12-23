@@ -1,12 +1,15 @@
 # Go Shared Memory (`shm`)
 
+[![CI](https://github.com/eslizn/shm/actions/workflows/ci.yml/badge.svg)](https://github.com/eslizn/shm/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/eslizn/shm.svg)](https://pkg.go.dev/github.com/eslizn/shm)
+
 [简体中文](README.md) | English
 
 A cross-platform Go 1.23+ shared memory library providing safe handle-based mappings, typed POD objects, high-performance lock-free ring queues, and **cross-container / cross-process crash auto-recovery** with zero background heartbeat goroutines. No third-party runtime dependencies beyond `golang.org/x/sys`.
 
 ## Features
 
-- **Cross-platform parity**: Full support for **Linux, macOS, Windows, and FreeBSD**. Passes `go vet` and `go build` cleanly across `linux/amd64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`, and `freebsd/amd64`.
+- **Cross-platform parity**: Full support for **Linux, macOS, Windows, and FreeBSD**. Passes `go vet` and `go build` cleanly across `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`, and `freebsd/amd64`.
 - **Safe handle-based API (`Region` & `Object[T]`)**:
   - Idempotent `Close()` backed by `atomic.Bool`, always unmapping memory and releasing locks/fds even if `Flush()` fails;
   - Zero-allocation in-place `Reset()` using `clear`, eliminating whole-object heap copies;
