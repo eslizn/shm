@@ -15,9 +15,9 @@ const (
 
 	ringHeaderSize    = 512
 	workerTableOffset = ringHeaderSize
-	workerEntrySize   = 16
+	workerEntrySize   = 32
 
-	ringVersion     uint32 = 1
+	ringVersion     uint32 = 2
 	ringEndianMagic uint32 = 0x01020304
 
 	ringKindTyped uint32 = 1
@@ -42,8 +42,8 @@ var (
 
 // ringHeader occupies exactly 512 bytes (4 x 128B cache lines).
 // CL0: immutable metadata + State + Checksum
-// CL1: producer hot line (Tail, Dropped)
-// CL2: consumer hot line (Head, Recovered)
+// CL1: producer hot line (Tail, Dropped, ProducerOwner)
+// CL2: consumer hot line (Head, Recovered, ConsumerOwner, consumer clear journal)
 // CL3: worker allocator & diagnostics (NextWorkerEpoch, CreatedAt, CreatorPID)
 type ringHeader struct {
 	// CL 0 (bytes 0..127)
@@ -70,12 +70,20 @@ type ringHeader struct {
 	// CL 1 (bytes 128..255) - Producer hot line
 	Tail    atomic.Uint64
 	Dropped atomic.Uint64
-	_pad1   [112]byte
+	// ProducerOwner is the owner token of the handle holding the SPSC producer role (0 = free).
+	ProducerOwner atomic.Uint64
+	_pad1         [104]byte
 
 	// CL 2 (bytes 256..383) - Consumer hot line
 	Head      atomic.Uint64
 	Recovered atomic.Uint64
-	_pad2     [112]byte
+	// ConsumerOwner is the owner token of the handle holding the SPSC/MPSC consumer role (0 = free).
+	ConsumerOwner atomic.Uint64
+	// ConsClaimPos/ConsClaimSize journal an in-progress MPSC frame clear so that a consumer
+	// crashing between zeroing a frame and publishing Head can be completed by its successor.
+	ConsClaimPos  atomic.Uint64
+	ConsClaimSize atomic.Uint64
+	_pad2         [88]byte
 
 	// CL 3 (bytes 384..511) - Diagnostics & worker epoch allocator
 	NextWorkerEpoch atomic.Uint64
@@ -84,10 +92,14 @@ type ringHeader struct {
 	_pad3           [104]byte
 }
 
-// workerEntry occupies 16 bytes in the cold WorkerTable region.
+// workerEntry occupies 32 bytes in the cold WorkerTable region.
+// ClaimPos/ClaimSize journal an MPSC producer's in-flight Tail reservation (ClaimSize == 0 means
+// no claim) so that a frame whose header was never written can be reconstructed after a crash.
 type workerEntry struct {
-	Token atomic.Uint64
-	PID   int64
+	Token     atomic.Uint64
+	PID       atomic.Int64
+	ClaimPos  atomic.Uint64
+	ClaimSize atomic.Uint64
 }
 
 func init() {
@@ -316,6 +328,7 @@ func sniffRingHeader(path string, wantMagic [8]byte) (discoveredHeader, error) {
 }
 
 // RingStats reports point-in-time queue state and diagnostics.
+// Stats never performs system calls; use ActiveWorkers for the (syscall-based) live handle count.
 type RingStats struct {
 	Len            uint64
 	Cap            uint64
@@ -323,7 +336,6 @@ type RingStats struct {
 	Tail           uint64
 	Dropped        uint64
 	Recovered      uint64
-	ActiveWorkers  int
 	Mode           RingMode
 	Overwrite      bool
 	MaxMessageSize int

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
-	"time"
 	"unsafe"
 )
 
@@ -15,52 +14,42 @@ const (
 	slotStateEvicting uint64 = 3
 )
 
+// recoveryTracker counts consecutive stalls at the same position so that kernel liveness
+// probes (system calls) are only issued after CheckThreshold stalls.
 type recoveryTracker struct {
-	cfg         RecoveryConfig
-	enabled     bool
-	stuckPos    atomic.Uint64
-	stuckHits   atomic.Int64
-	stuckAtNano atomic.Int64
+	thresh    int64
+	stuckPos  atomic.Uint64
+	stuckHits atomic.Int64
 }
 
-func newRecoveryTracker(enabled bool, cfg RecoveryConfig) recoveryTracker {
-	return recoveryTracker{
-		cfg:     cfg,
-		enabled: enabled,
+func (rt *recoveryTracker) init(enabled bool, cfg RecoveryConfig) {
+	rt.thresh = 0
+	if enabled {
+		rt.thresh = int64(cfg.CheckThreshold)
+		if rt.thresh <= 0 {
+			rt.thresh = defaultCheckThreshold
+		}
 	}
 }
 
 func (rt *recoveryTracker) reset() {
 	if rt.stuckHits.Load() != 0 {
 		rt.stuckHits.Store(0)
-		rt.stuckAtNano.Store(0)
 	}
 }
 
-// observe records a stall at pos and returns (shouldProbe, timedOut).
-func (rt *recoveryTracker) observe(pos uint64) (bool, bool) {
-	if !rt.enabled {
-		return false, false
+// observe records a stall at pos and reports whether a liveness probe is due.
+func (rt *recoveryTracker) observe(pos uint64) bool {
+	if rt.thresh == 0 {
+		return false
 	}
-	hits := rt.stuckHits.Load()
-	if hits == 0 || rt.stuckPos.Load() != pos {
+	if rt.stuckHits.Load() == 0 || rt.stuckPos.Load() != pos {
 		rt.stuckPos.Store(pos)
 		rt.stuckHits.Store(1)
-		rt.stuckAtNano.Store(time.Now().UnixNano())
-		return false, false
+		return rt.thresh <= 1
 	}
-	hits = rt.stuckHits.Add(1)
-	thresh := int64(rt.cfg.CheckThreshold)
-	if hits < thresh || hits%thresh != 0 {
-		return false, false
-	}
-	since := rt.stuckAtNano.Load()
-	if since == 0 {
-		rt.stuckAtNano.Store(time.Now().UnixNano())
-		return true, false
-	}
-	timedOut := time.Since(time.Unix(0, since)) >= rt.cfg.StallTimeout
-	return true, timedOut
+	hits := rt.stuckHits.Add(1)
+	return hits >= rt.thresh && hits%rt.thresh == 0
 }
 
 type workerHandle struct {
@@ -73,9 +62,16 @@ type workerHandle struct {
 	enabled    bool
 }
 
-// registerWorker detects cold restarts via the Byte 1 global lock, optionally invoking coldRepairFn,
-// then acquires an exclusive Byte 1+slot worker liveness lock and records its unique token.
-func registerWorker(hdr *ringHeader, data []byte, lock fileLock, maxWorkers int, autoRecover bool, coldRepairFn func() uint64) (*workerHandle, error) {
+// claimPending reports whether a worker entry journals an MPSC reservation that the
+// consumer has not passed yet (and that may therefore still be needed for recovery).
+func claimPending(e *workerEntry, head uint64) bool {
+	return e.ClaimSize.Load() != 0 && int64(e.ClaimPos.Load()-head) >= 0
+}
+
+// registerWorker detects cold restarts via the global lock (invoking coldRepairFn while
+// the stale worker table, including its journals, is still intact), then acquires an exclusive
+// worker liveness lock and records a unique owner token.
+func registerWorker(hdr *ringHeader, data []byte, lock fileLock, maxWorkers int, autoRecover bool, coldRepairFn func(table []workerEntry) uint64) (*workerHandle, error) {
 	table := workerTableAt(data, maxWorkers)
 	wh := &workerHandle{
 		hdr:        hdr,
@@ -93,31 +89,44 @@ func registerWorker(hdr *ringHeader, data []byte, lock fileLock, maxWorkers int,
 		return nil, err
 	}
 	if alone {
-		// 0 live peers exist: safely clear stale worker table and run cold-restart repair.
-		for i := range table {
-			table[i].Token.Store(0)
-			table[i].PID = 0
-		}
+		// No live peers: repair using the journals, then drop every stale entry and role.
 		if coldRepairFn != nil {
-			if repaired := coldRepairFn(); repaired > 0 {
+			if repaired := coldRepairFn(table); repaired > 0 {
 				hdr.Recovered.Add(repaired)
 			}
 		}
+		for i := range table {
+			table[i].Token.Store(0)
+			table[i].PID.Store(0)
+			table[i].ClaimSize.Store(0)
+			table[i].ClaimPos.Store(0)
+		}
+		hdr.ProducerOwner.Store(0)
+		hdr.ConsumerOwner.Store(0)
+		hdr.ConsClaimSize.Store(0)
 	}
 	if err := lock.lockGlobalShared(); err != nil {
 		return nil, err
 	}
 
 	slot := 0
-	for s := 1; s <= maxWorkers; s++ {
-		ok, err := lock.tryLockWorker(s)
-		if err != nil {
-			_ = lock.unlockGlobal()
-			return nil, err
-		}
-		if ok {
-			slot = s
-			break
+	head := hdr.Head.Load()
+	// Pass 0 prefers entries without a pending journal so that dead producers' journals
+	// survive until the consumer has used them; pass 1 takes any free liveness slot.
+	for pass := 0; pass < 2 && slot == 0; pass++ {
+		for s := 1; s <= maxWorkers; s++ {
+			if pass == 0 && claimPending(&table[s-1], head) {
+				continue
+			}
+			ok, err := lock.tryLockWorker(s)
+			if err != nil {
+				_ = lock.unlockGlobal()
+				return nil, err
+			}
+			if ok {
+				slot = s
+				break
+			}
 		}
 	}
 	if slot == 0 {
@@ -130,8 +139,11 @@ func registerWorker(hdr *ringHeader, data []byte, lock fileLock, maxWorkers int,
 		epoch = hdr.NextWorkerEpoch.Add(1)
 	}
 	tok := makeOwnerToken(epoch, slot)
-	table[slot-1].PID = int64(os.Getpid())
-	table[slot-1].Token.Store(tok)
+	e := &table[slot-1]
+	e.PID.Store(int64(os.Getpid()))
+	e.ClaimSize.Store(0)
+	e.ClaimPos.Store(0)
+	e.Token.Store(tok)
 	wh.slot = slot
 	wh.token = tok
 	return wh, nil
@@ -142,8 +154,10 @@ func (w *workerHandle) unregister() {
 		return
 	}
 	if w.slot > 0 && w.slot <= len(w.table) {
-		w.table[w.slot-1].Token.CompareAndSwap(w.token, 0)
-		w.table[w.slot-1].PID = 0
+		e := &w.table[w.slot-1]
+		e.ClaimSize.Store(0)
+		e.Token.CompareAndSwap(w.token, 0)
+		e.PID.Store(0)
 		_ = w.lock.unlockWorker(w.slot)
 		w.slot = 0
 		w.token = 0
@@ -151,6 +165,25 @@ func (w *workerHandle) unregister() {
 	_ = w.lock.unlockGlobal()
 }
 
+// entry returns this handle's own worker table entry (nil when recovery is disabled).
+func (w *workerHandle) entry() *workerEntry {
+	if w == nil || !w.enabled || w.slot <= 0 {
+		return nil
+	}
+	return &w.table[w.slot-1]
+}
+
+// isSlotAlive reports whether the worker registered in table slot s (1-based) is alive.
+func (w *workerHandle) isSlotAlive(s int) bool {
+	if s == w.slot {
+		return true
+	}
+	alive, err := w.lock.isWorkerAlive(s)
+	return err != nil || alive // be conservative on probe errors
+}
+
+// isOwnerDead reports whether tok belongs to a handle that is gone: its worker entry no longer
+// carries tok (closed / re-registered) or its kernel liveness lock is free (process died).
 func (w *workerHandle) isOwnerDead(tok uint64) bool {
 	if w == nil || !w.enabled || tok == 0 {
 		return false
@@ -159,38 +192,13 @@ func (w *workerHandle) isOwnerDead(tok uint64) bool {
 	if slot <= 0 || slot > w.maxWorkers {
 		return true
 	}
-	if slot == w.slot && tok == w.token {
+	if tok == w.token {
 		return false
 	}
-	// Fast path: slot already unregistered or reused by a newer epoch (0 syscalls).
 	if w.table[slot-1].Token.Load() != tok {
 		return true
 	}
-	alive, err := w.lock.isWorkerAlive(slot)
-	if err != nil {
-		return false
-	}
-	return !alive
-}
-
-func (w *workerHandle) hasAnyDeadWorker() bool {
-	if w == nil || !w.enabled {
-		return false
-	}
-	for s := 1; s <= w.maxWorkers; s++ {
-		if s == w.slot {
-			continue
-		}
-		tok := w.table[s-1].Token.Load()
-		if tok == 0 {
-			continue
-		}
-		alive, err := w.lock.isWorkerAlive(s)
-		if err == nil && !alive {
-			return true
-		}
-	}
-	return false
+	return !w.isSlotAlive(slot)
 }
 
 func (w *workerHandle) activeWorkers() int {
@@ -206,31 +214,34 @@ func (w *workerHandle) activeWorkers() int {
 		if w.table[s-1].Token.Load() == 0 {
 			continue
 		}
-		alive, err := w.lock.isWorkerAlive(s)
-		if err == nil && alive {
+		if alive, err := w.lock.isWorkerAlive(s); err == nil && alive {
 			count++
 		}
 	}
 	return count
 }
 
-// clearDeadWorkerTokens cleans stale WorkerTable entries whose kernel locks are free.
+// clearDeadWorkerTokens cleans stale WorkerTable entries whose kernel locks are free,
+// keeping entries whose MPSC journal may still be needed by the consumer.
 func (w *workerHandle) clearDeadWorkerTokens() {
 	if w == nil || !w.enabled {
 		return
 	}
+	head := w.hdr.Head.Load()
 	for s := 1; s <= w.maxWorkers; s++ {
 		if s == w.slot {
 			continue
 		}
-		tok := w.table[s-1].Token.Load()
-		if tok == 0 {
+		e := &w.table[s-1]
+		tok := e.Token.Load()
+		if tok == 0 || claimPending(e, head) {
 			continue
 		}
-		alive, err := w.lock.isWorkerAlive(s)
-		if err == nil && !alive {
-			w.table[s-1].Token.CompareAndSwap(tok, 0)
-			w.table[s-1].PID = 0
+		if alive, err := w.lock.isWorkerAlive(s); err == nil && !alive {
+			if e.Token.CompareAndSwap(tok, 0) {
+				e.ClaimSize.Store(0)
+				e.PID.Store(0)
+			}
 		}
 	}
 }

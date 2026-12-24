@@ -19,9 +19,9 @@ func TestRingSPSCNormal(t *testing.T) {
 	_, err = NewRing[uint64](1, WithName("bad"), WithFinder(finder))
 	require.ErrorIs(t, err, ErrInvalidSize)
 	_, err = NewRing[uint64](8, WithName("bad"), WithFinder(finder), WithMode(ModeMPSC))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 	_, err = NewRing[uint64](8, WithName("bad"), WithFinder(finder), WithMode(ModeMPMC), WithOverwrite(true))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 
 	r, err := NewRing[uint64](8, WithName("spsc"), WithFinder(finder))
 	require.NoError(t, err)
@@ -107,7 +107,12 @@ func TestRingSPSCNormal(t *testing.T) {
 	attached, err := AttachRing[uint64](WithName("spsc"), WithFinder(finder))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, attached.Close()) }()
-	require.NoError(t, attached.TryPush(456))
+	require.Equal(t, uint64(0), attached.Stats().Len)
+	// r holds both SPSC roles: a second handle cannot act as producer or consumer.
+	require.ErrorIs(t, attached.TryPush(456), ErrRoleTaken)
+	_, err = attached.TryPop()
+	require.ErrorIs(t, err, ErrRoleTaken)
+	require.NoError(t, r.TryPush(456))
 	v, err := r.TryPop()
 	require.NoError(t, err)
 	require.Equal(t, uint64(456), v)
@@ -297,7 +302,9 @@ func TestRingAttachValidationForceAndWorkers(t *testing.T) {
 	// Isomorphic struct attaches seamlessly.
 	iso, err := AttachRing[isoStructB](WithName("typed"), WithFinder(finder))
 	require.NoError(t, err)
-	require.Equal(t, 2, iso.Stats().ActiveWorkers)
+	workers, err := iso.ActiveWorkers()
+	require.NoError(t, err)
+	require.Equal(t, 2, workers)
 
 	// 3rd handle fails with ErrTooManyWorkers.
 	_, err = AttachRing[isoStructB](WithName("typed"), WithFinder(finder))
@@ -403,7 +410,7 @@ func TestRingReviewRegressions(t *testing.T) {
 	// AttachRing with partial RecoveryConfig (MaxWorkers=0) inherits MaxWorkers from header.
 	r16, err := NewRing[uint64](8, WithName("mw16"), WithFinder(finder), WithMode(ModeMPMC), WithRecoveryConfig(RecoveryConfig{MaxWorkers: 16}))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, r16.Close()) }()
+	defer func() { require.NoError(t, r16.Close()) }() // idempotent; closed explicitly below
 
 	att16, err := AttachRing[uint64](WithName("mw16"), WithFinder(finder), WithRecoveryConfig(RecoveryConfig{CheckThreshold: 16}))
 	require.NoError(t, err)
@@ -414,6 +421,11 @@ func TestRingReviewRegressions(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, rSame.Created())
 	require.NoError(t, rSame.Close())
+
+	// A mismatched WithForce(true) rebuild is refused while another live handle (r16) is attached.
+	_, err = NewRing[int64](8, WithName("mw16"), WithFinder(finder), WithMode(ModeMPMC), WithForce(true), WithRecoveryConfig(RecoveryConfig{MaxWorkers: 16}))
+	require.ErrorIs(t, err, ErrBusy)
+	require.NoError(t, r16.Close()) // idempotent with the deferred Close
 
 	rRebuilt, err := NewRing[int64](8, WithName("mw16"), WithFinder(finder), WithMode(ModeMPMC), WithForce(true), WithRecoveryConfig(RecoveryConfig{MaxWorkers: 16}))
 	require.NoError(t, err)

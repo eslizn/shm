@@ -1,370 +1,154 @@
 package shm
 
-import "sync/atomic"
+import "unsafe"
 
-// --- ByteRing MPMC Mode (runtime fixed-slot 2x-stepped Vyukov with Cancel and owner recovery) ---
+// --- ByteRing fixed-slot modes: MPMC and SPSC+Overwrite (payload handling on top of ringCore) ---
+//
+// Slot layout: seq (+0), owner (+8), payload length (+16), flags (+20), payload (+24).
 
-func (b *ByteRing) claimWriteMPMC() (pos uint64, idx uint64, ok bool) {
-	myTok := b.worker.token
-	for {
-		t := b.hdr.Tail.Load()
-		idx = t & b.mask
-		base := b.slotBase(idx)
-		sp := slotSeqPtr(base)
-		seq := atomic.LoadUint64(sp)
-		diff := int64(seq - 2*t)
-		if diff == 0 {
-			if b.hdr.Tail.CompareAndSwap(t, t+1) {
-				if b.autoRecover {
-					atomic.StoreUint64(slotOwnerPtr(base), myTok)
-				}
-				b.prodRecovery.reset()
-				return t, idx, true
-			}
-			continue
-		}
-		if diff < 0 {
-			if shouldProbe, timedOut := b.prodRecovery.observe(t); shouldProbe {
-				if b.recoverProducerAtMPMC(t, timedOut) {
-					continue
-				}
-			}
-			return t, idx, false
-		}
-	}
-}
-
-func (b *ByteRing) tryPushMPMC(msg []byte) error {
-	t, idx, ok := b.claimWriteMPMC()
-	if !ok {
-		return ErrFull
-	}
-	base := b.slotBase(idx)
-	atomic.StoreUint32(byteSlotLenPtr(base), uint32(len(msg)))
-	*byteSlotFlagsPtr(base) = 0
+func (b *ByteRing) writeByteSlot(base unsafe.Pointer, msg []byte) {
+	setByteSlotLen(base, len(msg))
 	if len(msg) > 0 {
 		copy(byteSlotPayload(base, len(msg)), msg)
 	}
-	if b.autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
+}
+
+// readByteSlotLen returns the stored payload length of a claimed slot, or an error if it is
+// corrupted (exceeds MaxMessageSize).
+func (b *ByteRing) readByteSlotLen(base unsafe.Pointer) (int, error) {
+	n := byteSlotLen(base)
+	if n > b.maxMsgSize {
+		return 0, errCorruptedLen(n, b.maxMsgSize)
 	}
-	atomic.StoreUint64(slotSeqPtr(base), 2*t+1)
+	return n, nil
+}
+
+// --- MPMC ---
+
+func (b *ByteRing) tryPushMPMC(msg []byte) error {
+	t, base, err := b.claimWriteMPMC(&b.prod)
+	if err != nil {
+		return err
+	}
+	b.writeByteSlot(base, msg)
+	b.commitMPMC(t, base)
 	return nil
 }
 
 func (b *ByteRing) tryReserveMPMC(size int) (WriteReservation, error) {
-	t, idx, ok := b.claimWriteMPMC()
-	if !ok {
-		return WriteReservation{}, ErrFull
+	t, base, err := b.claimWriteMPMC(&b.prod)
+	if err != nil {
+		return WriteReservation{}, err
 	}
-	base := b.slotBase(idx)
-	return WriteReservation{
-		ring: b,
-		buf:  byteSlotPayload(base, size),
-		pos:  t,
-	}, nil
-}
-
-func (b *ByteRing) commitWriteMPMC(pos, idx uint64, n int) {
-	base := b.slotBase(idx)
-	atomic.StoreUint32(byteSlotLenPtr(base), uint32(n))
-	*byteSlotFlagsPtr(base) = 0
-	if b.autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-	atomic.StoreUint64(slotSeqPtr(base), 2*pos+1)
-}
-
-func (b *ByteRing) cancelWriteMPMC(pos, idx uint64) {
-	base := b.slotBase(idx)
-	if b.autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-	atomic.StoreUint64(slotSeqPtr(base), 2*pos+2)
-}
-
-func (b *ByteRing) claimReadMPMC() (pos uint64, idx uint64, ok bool) {
-	myTok := b.worker.token
-	for {
-		h := b.hdr.Head.Load()
-		idx = h & b.mask
-		base := b.slotBase(idx)
-		sp := slotSeqPtr(base)
-		seq := atomic.LoadUint64(sp)
-		readySeq := 2*h + 1
-		skipSeq := 2*h + 2
-		if seq == readySeq {
-			if b.hdr.Head.CompareAndSwap(h, h+1) {
-				if b.autoRecover {
-					atomic.StoreUint64(slotOwnerPtr(base), myTok)
-				}
-				b.consRecovery.reset()
-				return h, idx, true
-			}
-			continue
-		}
-		if seq == skipSeq {
-			if b.hdr.Head.CompareAndSwap(h, h+1) {
-				atomic.StoreUint64(sp, 2*(h+b.cap))
-				b.consRecovery.reset()
-			}
-			continue
-		}
-		if int64(seq-readySeq) < 0 {
-			if shouldProbe, timedOut := b.consRecovery.observe(h); shouldProbe {
-				if b.recoverConsumerAtMPMC(h, timedOut) {
-					continue
-				}
-			}
-			return h, idx, false
-		}
-	}
+	return WriteReservation{ring: b, buf: byteSlotPayload(base, size), pos: t}, nil
 }
 
 func (b *ByteRing) tryPopMPMC(dst []byte) ([]byte, error) {
-	myTok := b.worker.token
-	for {
-		h := b.hdr.Head.Load()
-		idx := h & b.mask
-		base := b.slotBase(idx)
-		sp := slotSeqPtr(base)
-		seq := atomic.LoadUint64(sp)
-		readySeq := 2*h + 1
-		skipSeq := 2*h + 2
-		if seq == readySeq {
-			// Atomically read message length before claiming Head so ErrBufferTooSmall avoids
-			// dropping the message on single/uncontended reads while remaining -race clean.
-			n := int(atomic.LoadUint32(byteSlotLenPtr(base)))
-			if atomic.LoadUint64(sp) != readySeq {
-				continue
-			}
-			if len(dst) < n {
-				return nil, ErrBufferTooSmall
-			}
-			if !b.hdr.Head.CompareAndSwap(h, h+1) {
-				continue
-			}
-			if b.autoRecover {
-				atomic.StoreUint64(slotOwnerPtr(base), myTok)
-			}
-			b.consRecovery.reset()
-			n = int(atomic.LoadUint32(byteSlotLenPtr(base)))
-			if len(dst) < n {
-				if b.autoRecover {
-					atomic.StoreUint64(slotOwnerPtr(base), 0)
-				}
-				atomic.StoreUint64(sp, 2*(h+b.cap))
-				return nil, ErrBufferTooSmall
-			}
-			if n > 0 {
-				copy(dst, byteSlotPayload(base, n))
-			}
-			if b.autoRecover {
-				atomic.StoreUint64(slotOwnerPtr(base), 0)
-			}
-			atomic.StoreUint64(sp, 2*(h+b.cap))
-			return dst[:n], nil
-		}
-		if seq == skipSeq {
-			if b.hdr.Head.CompareAndSwap(h, h+1) {
-				atomic.StoreUint64(sp, 2*(h+b.cap))
-				b.consRecovery.reset()
-			}
-			continue
-		}
-		if int64(seq-readySeq) < 0 {
-			if shouldProbe, timedOut := b.consRecovery.observe(h); shouldProbe {
-				if b.recoverConsumerAtMPMC(h, timedOut) {
-					continue
-				}
-			}
-			return nil, ErrEmpty
-		}
+	h, base, err := b.claimReadMPMC(&b.cons, len(dst))
+	if err != nil {
+		return nil, err
 	}
+	n, err := b.readByteSlotLen(base)
+	if err != nil {
+		b.releaseMPMC(h, base)
+		return nil, err
+	}
+	copy(dst, byteSlotPayload(base, n))
+	b.releaseMPMC(h, base)
+	return dst[:n], nil
 }
 
 func (b *ByteRing) tryPeekMPMC() (ReadView, error) {
-	h, idx, ok := b.claimReadMPMC()
-	if !ok {
-		return ReadView{}, ErrEmpty
+	h, base, err := b.claimReadMPMC(&b.cons, -1)
+	if err != nil {
+		return ReadView{}, err
 	}
-	base := b.slotBase(idx)
-	n := int(atomic.LoadUint32(byteSlotLenPtr(base)))
-	return ReadView{
-		ring: b,
-		buf:  byteSlotPayload(base, n),
-		pos:  h,
-	}, nil
+	n, err := b.readByteSlotLen(base)
+	if err != nil {
+		b.releaseMPMC(h, base)
+		return ReadView{}, err
+	}
+	return ReadView{ring: b, buf: byteSlotPayload(base, n), pos: h}, nil
 }
 
-func (b *ByteRing) releaseReadMPMC(pos, idx uint64) {
-	base := b.slotBase(idx)
-	if b.autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
+// --- SPSC + Overwrite ---
+
+func (b *ByteRing) prodOWReady() error {
+	if err := b.ensureProd(); err != nil {
+		return err
 	}
-	atomic.StoreUint64(slotSeqPtr(base), 2*(pos+b.cap))
+	if b.prod.busy {
+		return ErrAlreadyReserved
+	}
+	return nil
 }
 
-func (b *ByteRing) recoverConsumerAtMPMC(h uint64, timedOut bool) bool {
-	if !b.autoRecover || b.worker == nil {
-		return false
+func (b *ByteRing) consOWReady() error {
+	if err := b.ensureCons(); err != nil {
+		return err
 	}
-	t := b.hdr.Tail.Load()
-	if h >= t {
-		return false
+	if b.cons.busy {
+		return ErrAlreadyPinned
 	}
-	base := b.slotBase(h & b.mask)
-	sp := slotSeqPtr(base)
-	op := slotOwnerPtr(base)
-	if atomic.LoadUint64(sp) != 2*h {
-		return false
-	}
-	tok := atomic.LoadUint64(op)
-	dead := b.worker.isOwnerDead(tok)
-	if !dead && !(timedOut && tok == 0 && b.worker.hasAnyDeadWorker()) {
-		return false
-	}
-	if atomic.LoadUint64(sp) != 2*h {
-		return false
-	}
-	if tok != 0 && !atomic.CompareAndSwapUint64(op, tok, 0) {
-		return false
-	}
-	if atomic.CompareAndSwapUint64(sp, 2*h, 2*h+2) {
-		b.hdr.Recovered.Add(1)
-		return true
-	}
-	return false
+	return nil
 }
 
-func (b *ByteRing) recoverProducerAtMPMC(t uint64, timedOut bool) bool {
-	if !b.autoRecover || b.worker == nil || t < b.cap {
-		return false
+func (b *ByteRing) tryPushSPSCOverwrite(msg []byte) error {
+	if err := b.prodOWReady(); err != nil {
+		return err
 	}
-	cPos := t - b.cap
-	h := b.hdr.Head.Load()
-	if cPos >= h {
-		return false
+	t, base, err := b.claimWriteOW(&b.prod)
+	if err != nil {
+		return err
 	}
-	base := b.slotBase(cPos & b.mask)
-	sp := slotSeqPtr(base)
-	op := slotOwnerPtr(base)
-	seq := atomic.LoadUint64(sp)
-	if seq != 2*cPos+1 && seq != 2*cPos+2 {
-		return false
-	}
-	tok := atomic.LoadUint64(op)
-	dead := b.worker.isOwnerDead(tok)
-	if !dead && !(timedOut && tok == 0 && b.worker.hasAnyDeadWorker()) {
-		return false
-	}
-	if atomic.LoadUint64(sp) != seq {
-		return false
-	}
-	if tok != 0 && !atomic.CompareAndSwapUint64(op, tok, 0) {
-		return false
-	}
-	if atomic.CompareAndSwapUint64(sp, seq, 2*t) {
-		b.hdr.Recovered.Add(1)
-		return true
-	}
-	return false
+	b.writeByteSlot(base, msg)
+	b.commitOW(t, base)
+	return nil
 }
 
-func (b *ByteRing) recoverOnlineMPMC() uint64 {
-	if !b.autoRecover || b.worker == nil {
-		return 0
+func (b *ByteRing) tryReserveSPSCOverwrite(size int) (WriteReservation, error) {
+	if err := b.prodOWReady(); err != nil {
+		return WriteReservation{}, err
 	}
-	var repaired uint64
-	h := b.hdr.Head.Load()
-	t := b.hdr.Tail.Load()
-	if t > h {
-		limit := t - h
-		if limit > b.cap {
-			limit = b.cap
-		}
-		for i := uint64(0); i < limit; i++ {
-			pos := h + i
-			base := b.slotBase(pos & b.mask)
-			sp := slotSeqPtr(base)
-			op := slotOwnerPtr(base)
-			if atomic.LoadUint64(sp) != 2*pos {
-				continue
-			}
-			tok := atomic.LoadUint64(op)
-			if !b.worker.isOwnerDead(tok) {
-				continue
-			}
-			if atomic.LoadUint64(sp) != 2*pos {
-				continue
-			}
-			if !atomic.CompareAndSwapUint64(op, tok, 0) {
-				continue
-			}
-			if atomic.CompareAndSwapUint64(sp, 2*pos, 2*pos+2) {
-				repaired++
-			}
-		}
+	t, base, err := b.claimWriteOW(&b.prod)
+	if err != nil {
+		return WriteReservation{}, err
 	}
-	if t >= b.cap {
-		start := t - b.cap
-		for pos := start; pos < h && pos-start < b.cap; pos++ {
-			base := b.slotBase(pos & b.mask)
-			sp := slotSeqPtr(base)
-			op := slotOwnerPtr(base)
-			seq := atomic.LoadUint64(sp)
-			if seq != 2*pos+1 && seq != 2*pos+2 {
-				continue
-			}
-			tok := atomic.LoadUint64(op)
-			if !b.worker.isOwnerDead(tok) {
-				continue
-			}
-			if atomic.LoadUint64(sp) != seq {
-				continue
-			}
-			if !atomic.CompareAndSwapUint64(op, tok, 0) {
-				continue
-			}
-			if atomic.CompareAndSwapUint64(sp, seq, 2*(pos+b.cap)) {
-				repaired++
-			}
-		}
-	}
-	if repaired > 0 {
-		b.hdr.Recovered.Add(repaired)
-	}
-	return repaired
+	b.prod.busy = true
+	return WriteReservation{ring: b, buf: byteSlotPayload(base, size), pos: t}, nil
 }
 
-func (b *ByteRing) coldRepairMPMC() uint64 {
-	var repaired uint64
-	h := b.hdr.Head.Load()
-	t := b.hdr.Tail.Load()
-	if h > t || t-h > b.cap {
-		b.hdr.Head.Store(0)
-		b.hdr.Tail.Store(0)
-		b.initSlots()
-		return b.cap
+func (b *ByteRing) tryPopSPSCOverwrite(dst []byte) ([]byte, error) {
+	if err := b.consOWReady(); err != nil {
+		return nil, err
 	}
-	for i := uint64(0); i < b.cap; i++ {
-		pos := h + ((i - (h & b.mask)) & b.mask)
-		base := b.slotBase(i)
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-		sp := slotSeqPtr(base)
-		seq := atomic.LoadUint64(sp)
-		if pos < t {
-			if seq == 2*pos+1 || seq == 2*pos+2 {
-				continue
-			}
-			atomic.StoreUint64(sp, 2*pos+2)
-			repaired++
-		} else {
-			if seq != 2*pos {
-				atomic.StoreUint64(sp, 2*pos)
-				repaired++
-			}
-		}
+	h, base, err := b.claimReadOW(&b.cons, len(dst))
+	if err != nil {
+		return nil, err
 	}
-	return repaired
+	n, err := b.readByteSlotLen(base)
+	if err != nil {
+		b.releaseOW(h, base)
+		return nil, err
+	}
+	copy(dst, byteSlotPayload(base, n))
+	b.releaseOW(h, base)
+	return dst[:n], nil
+}
+
+func (b *ByteRing) tryPeekSPSCOverwrite() (ReadView, error) {
+	if err := b.consOWReady(); err != nil {
+		return ReadView{}, err
+	}
+	h, base, err := b.claimReadOW(&b.cons, -1)
+	if err != nil {
+		return ReadView{}, err
+	}
+	n, err := b.readByteSlotLen(base)
+	if err != nil {
+		b.releaseOW(h, base)
+		return ReadView{}, err
+	}
+	b.cons.busy = true
+	return ReadView{ring: b, buf: byteSlotPayload(base, n), pos: h}, nil
 }

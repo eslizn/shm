@@ -117,13 +117,13 @@ func TestRegionLifecycleAndOptions(t *testing.T) {
 	_, err := OpenRegion(0, WithName("r0"), WithFinder(finder))
 	require.ErrorIs(t, err, ErrInvalidSize)
 	_, err = OpenRegion(64, WithName(""), WithFinder(finder))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 	_, err = OpenRegion(64, WithName("r1"), WithFinder(nil))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 	_, err = OpenRegion(64, WithName("r2"), WithFinder(finder), WithCreateOnly(true), WithOpenOnly(true))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 	_, err = OpenRegion(64, WithName("r3"), WithFinder(finder), WithReadOnly(true), WithForce(true))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 	_, err = OpenRegion(64, WithName("r4"), WithFinder(finder), WithOpenOnly(true))
 	require.ErrorIs(t, err, ErrNotFound)
 
@@ -187,7 +187,7 @@ func TestObjectLifecycle(t *testing.T) {
 
 	// Anonymous struct requires explicit WithName.
 	_, err := New[struct{ V int64 }](WithFinder(finder))
-	require.ErrorIs(t, err, ErrInvalidSize)
+	require.ErrorIs(t, err, ErrInvalidOption)
 
 	obj, err := New[testPOD](WithFinder(finder), WithSyncOnClose(true))
 	require.NoError(t, err)

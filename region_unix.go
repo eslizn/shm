@@ -88,7 +88,7 @@ func openUnixFileOFD(path string, opt *regionOptions) (fd int, err error) {
 	return fd, nil
 }
 
-func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
+func openRegionWithInit(path string, size int64, opt *regionOptions, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
 	if size <= 0 || uint64(size) > uint64(math.MaxInt) {
 		return nil, fmt.Errorf("%w: size %d out of range", ErrInvalidSize, size)
 	}
@@ -97,15 +97,15 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 	}
 
 	if useOFDLocks() {
-		r, retryPOSIX, err := openRegionUnixOFD(path, size, opt, keepLock, initFn)
+		r, retryPOSIX, err := openRegionUnixOFD(path, size, opt, initFn)
 		if !retryPOSIX {
 			return r, err
 		}
 	}
-	return openRegionUnixPOSIX(path, size, opt, keepLock, initFn)
+	return openRegionUnixPOSIX(path, size, opt, initFn)
 }
 
-func openRegionUnixOFD(path string, size int64, opt *regionOptions, keepLock bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, bool, error) {
+func openRegionUnixOFD(path string, size int64, opt *regionOptions, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, bool, error) {
 	fd, err := openUnixFileOFD(path, opt)
 	if err != nil {
 		return nil, false, err
@@ -119,7 +119,7 @@ func openRegionUnixOFD(path string, size int64, opt *regionOptions, keepLock boo
 		}
 		return nil, false, fmt.Errorf("%w: lockInit: %w", ErrSystemCall, err)
 	}
-	r, err := mapAndInitUnix(fd, path, size, opt, lk, keepLock, true, initFn)
+	r, err := mapAndInitUnix(fd, path, size, opt, lk, true, initFn)
 	if err != nil {
 		_ = lk.close()
 		_ = unix.Close(fd)
@@ -128,7 +128,7 @@ func openRegionUnixOFD(path string, size int64, opt *regionOptions, keepLock boo
 	return r, false, nil
 }
 
-func openRegionUnixPOSIX(path string, size int64, opt *regionOptions, keepLock bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
+func openRegionUnixPOSIX(path string, size int64, opt *regionOptions, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
 	flags := unix.O_RDWR
 	if opt.readOnly {
 		flags = unix.O_RDONLY
@@ -147,7 +147,7 @@ func openRegionUnixPOSIX(path string, size int64, opt *regionOptions, keepLock b
 		_ = lk.close()
 		return nil, err
 	}
-	r, err := mapAndInitUnix(entry.fd, path, size, opt, lk, keepLock, false, initFn)
+	r, err := mapAndInitUnix(entry.fd, path, size, opt, lk, false, initFn)
 	if err != nil {
 		_ = lk.close()
 		return nil, err
@@ -155,7 +155,7 @@ func openRegionUnixPOSIX(path string, size int64, opt *regionOptions, keepLock b
 	return r, nil
 }
 
-func mapAndInitUnix(fd int, path string, size int64, opt *regionOptions, lk fileLock, keepLock bool, ownsFD bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
+func mapAndInitUnix(fd int, path string, size int64, opt *regionOptions, lk fileLock, ownsFD bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return nil, fmt.Errorf("%w: fstat: %w", ErrSystemCall, err)
@@ -170,6 +170,10 @@ func mapAndInitUnix(fd int, path string, size int64, opt *regionOptions, lk file
 			return nil, fmt.Errorf("%w: file size %d, expected %d", ErrInvalidSize, stat.Size, size)
 		}
 		if stat.Size > 0 {
+			// Never truncate a file that another live handle still maps: SIGBUS / data loss.
+			if err := ensureExclusiveAccess(lk); err != nil {
+				return nil, err
+			}
 			if err := ftruncateRetry(fd, 0); err != nil {
 				return nil, fmt.Errorf("%w: ftruncate(0): %w", ErrSystemCall, err)
 			}
@@ -201,6 +205,14 @@ func mapAndInitUnix(fd int, path string, size int64, opt *regionOptions, lk file
 		}
 	}
 
+	// Every handle holds the global lock shared for its whole lifetime so that WithForce
+	// rebuilds and cold-restart repairs can detect live peers (idempotent for rings,
+	// which already took it while registering their worker).
+	if err := lk.lockGlobalShared(); err != nil {
+		_ = unix.Munmap(data)
+		return nil, err
+	}
+
 	if err := lk.unlockInit(); err != nil {
 		_ = unix.Munmap(data)
 		return nil, err
@@ -214,17 +226,10 @@ func mapAndInitUnix(fd int, path string, size int64, opt *regionOptions, lk file
 		readOnly:    opt.readOnly,
 		syncOnClose: opt.syncOnClose,
 		fd:          -1,
+		lock:        lk,
 	}
-	if keepLock {
-		r.lock = lk
-		if ownsFD {
-			r.fd = fd
-		}
-	} else {
-		_ = lk.close()
-		if ownsFD {
-			_ = unix.Close(fd)
-		}
+	if ownsFD {
+		r.fd = fd
 	}
 	return r, nil
 }
@@ -265,7 +270,6 @@ func platformClose(r *Region) error {
 		if err := unix.Munmap(r.data); err != nil {
 			errs = append(errs, fmt.Errorf("%w: munmap: %w", ErrSystemCall, err))
 		}
-		r.data = nil
 	}
 	if r.lock != nil {
 		if err := r.lock.close(); err != nil {

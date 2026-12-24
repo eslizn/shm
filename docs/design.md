@@ -32,43 +32,19 @@
 
 ---
 
-## 一、现状全面 Review 清单
+## 一、Review 修复记录（v2）
 
-### 1.1 高危 Bug 与跨平台兼容性问题（P0）
+早期 Review 清单中的问题已全部修复，本文后续章节描述的是修复后的实现。关键变更摘要：
 
-| 优先级 | 位置 | 问题描述 | 风险与影响 |
-|---|---|---|---|
-| **P0** | [go.mod](file:///home/antigravity/eslizn/shm/go.mod#L1) | 模块声明为 `module shm`，与 [README.md](file:///home/antigravity/eslizn/shm/README.md#L12) 及仓库路径 `github.com/eslizn/shm` 不匹配 | 外部执行 `go get github.com/eslizn/shm` 直接因 module path mismatch 失败 |
-| **P0** | [shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L10-L35) | `windows.CreateFile` 返回的句柄 `fp` **从未关闭**，且共享模式缺少 `FILE_SHARE_DELETE` | Windows 内核句柄永久泄漏，文件被锁定难以清理或删除 |
-| **P0** | [shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L24-L34) | `CreateFileMapping` 传 `maxSizeHigh=0, maxSizeLow=uint32(size)`，且**完全忽略现有文件大小校验与 `options.force` 缩容** | ≥4GB 尺寸静默截断；与 Unix 行为严重不一致（不返回 `ErrInvalidSize`，也不支持缩容截断） |
-| **P0** | [shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L45) | `return unsafe.Pointer(addr), nil` | `GOOS=windows GOARCH=amd64 go vet ./...` 直接报错：`possible misuse of unsafe.Pointer` |
-| **P0** | [shm_unix.go](file:///home/antigravity/eslizn/shm/shm_unix.go#L13-L47) | `Open` → `Fstat` → `Ftruncate` → `Mmap` **无文件锁保护** | 多进程并发首次启动存在 TOCTOU 竞态，可能重复截断或映射到 0 字节文件触发 **`SIGBUS`** |
-| **P0** | [shm.go](file:///home/antigravity/eslizn/shm/shm.go#L44-L58), [shm.go](file:///home/antigravity/eslizn/shm/shm.go#L61-L75) | `Flush(*p)` 与 `Close(*p)` 将 `*p` **按值传参**给 `Sizeof(any)`；`Memset` 执行 `*p = *new(T)` | 大对象（如 100MB）会在 Go 堆上分配并整块拷贝，且与其他写入方构成数据竞争；`Memset(nil)` 直接 panic |
-| **P0** | [shm.go](file:///home/antigravity/eslizn/shm/shm.go#L86-L110) | `Sizeof` 手算结构体对齐，未处理 Go 尾部零尺寸字段填充规则（如 `struct{ A int64; _ struct{} }`：`unsafe.Sizeof` 为 16，手算为 8） | 实际映射字节数小于结构体真实尺寸，读写尾字段越界导致内存破坏 / `SIGSEGV` |
-| **P0** | [shm_unix.go](file:///home/antigravity/eslizn/shm/shm_unix.go#L58-L64), [shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L55-L61) | `free()` 先调用 `flush()`，若 `flush()` 失败则直接 `return`，跳过 `MunmapPtr` / `UnmapViewOfFile` | 刷盘失败路径导致虚拟内存映射永久泄漏 |
-
-### 1.2 编码优雅性、边界条件与工程规范问题（P1 / P2）
-
-1. **裸指针 `*T` API 固有缺陷**（[shm.go](file:///home/antigravity/eslizn/shm/shm.go#L19-L75)）：
-   - `Close` 中 `p = nil`（[shm.go](file:///home/antigravity/eslizn/shm/shm.go#L73)）仅为局部值拷贝赋值，对调用方完全无效；无法防重复 `Close`（二次 `munmap` 可能误卸载已被复用的虚拟地址），也无法防误传普通堆指针。
-   - 无法保存底层句柄元数据（实际映射大小、文件路径、`created` 标志、Windows `fp` 句柄用于 `FlushFileBuffers`）。
-   - 缺少清理共享内存文件的 `Unlink()` / `Remove()` 能力。
-   - [README.md](file:///home/antigravity/eslizn/shm/README.md#L25-L45) 示例代码存在三处错误：`Value int` 会被当前 `Sizeof` 拒绝（报 `ErrInvalidType`）；`defer obj.Close()` 无法编译；`shm.Memset(obj)` 无返回值却紧跟 `if err != nil`。
-2. **`Sizeof` 与 `New` 边界疏漏**（[shm.go](file:///home/antigravity/eslizn/shm/shm.go#L19-L41), [shm.go](file:///home/antigravity/eslizn/shm/shm.go#L78-L125)）：
-   - `Sizeof(nil)` 会 nil 指针 panic；匿名类型/切片/指针报错时 `ref.Name()` 为空字符串（应使用 `ref.String()`）。
-   - 匿名结构体或数组未传 `WithName` 时 `typ.Name()` 为 `""`，会尝试打开 `/dev/shm` 目录报 `EISDIR`。
-   - 零尺寸类型（如 `struct{}`）未拦截，导致 `Mmap(..., 0, ...)` 报错且 `&mapping[0]` 存在越界风险。
-   - `int`、`uint`、`complex64`、`complex128` 被错误拒绝。
-   - `os.MkdirAll(..., os.ModePerm)` 使用 `0777` 过于宽松，应收紧为 `0755`。
-3. **Unix / Windows 实现细节问题**：
-   - [shm_unix.go](file:///home/antigravity/eslizn/shm/shm_unix.go#L1)：build tag `//go:build linux || darwin || freebsd` 可升级为 Go 1.19+ 标准 `//go:build unix`；保留映射 `[]byte` 改用更通用的 `unix.Munmap(data)` 而非 `unix.MunmapPtr`。
-   - [shm_unix.go](file:///home/antigravity/eslizn/shm/shm_unix.go#L14-L41)：`unix.Open` 缺少 `unix.O_CLOEXEC`（防 fork/exec fd 泄漏）；权限硬编码 `0666` 过于宽松；`Ftruncate` 后的 `unix.Seek(fd, 0, 0)` 与第二次 `unix.Fstat` 均无实际作用；`ErrSystemCall` 包装不统一；`Close` 默认强制 `MS_SYNC` 在 macOS/磁盘挂载路径代价过高。
-   - [shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L12)：`windows.StringToUTF16Ptr` 遇 NUL 字节会 panic，应改为 `windows.UTF16PtrFromString`；需补齐 `@TODO FlushFileBuffers`（[shm_windows.go](file:///home/antigravity/eslizn/shm/shm_windows.go#L50)）。
-   - [shm_linux.go](file:///home/antigravity/eslizn/shm/shm_linux.go#L5-L9)：通过 `init()` 改写全局函数变量 `defaultFinder`，且未判断 `/dev/shm` 是否存在/可写（受限容器环境可能失效），应改为按平台实现函数并支持自动降级到 `os.TempDir()`。
-   - [options.go](file:///home/antigravity/eslizn/shm/options.go#L28-L32)：`WithFinder(nil)` 未校验，后续调用会 panic。
-4. **依赖与测试问题**：
-   - [go.mod](file:///home/antigravity/eslizn/shm/go.mod#L6)：`github.com/pkg/errors` 已归档停止维护，可直接替换为标准库（除 `golang.org/x/sys` 外实现零第三方运行时依赖）。
-   - [shm_test.go](file:///home/antigravity/eslizn/shm/shm_test.go)：运行测试后遗留 `/dev/shm/test` 和 `/dev/shm/testStruct`；`TestMemset`（[shm_test.go](file:///home/antigravity/eslizn/shm/shm_test.go#L68-L76)）与 `BenchmarkMemset`（[shm_test.go](file:///home/antigravity/eslizn/shm/shm_test.go#L112-L118)）未调用 `Close` 泄漏映射；缺少异常路径、`WithForce`、`Flush` 及跨进程测试。
+| 类别 | 变更 |
+|---|---|
+| 崩溃恢复 | 槽位协议改为 **owner-first**（每次状态迁移前先 `CAS owner 0→token`，最后一次迁移后才释放），`recoverSlot` 按状态逐一修复；移除基于 `StallTimeout` 的猜测式兜底，判活只依赖内核锁 |
+| MPSC | 新增生产者日志（`workerEntry.ClaimPos/ClaimSize`）与消费者清理日志（`ConsClaimPos/ConsClaimSize`），可重建从未写出帧头的"空洞"并完成半途中断的清理 |
+| 角色仲裁 | SPSC 生产/消费角色与 MPSC 消费角色通过 `ProducerOwner`/`ConsumerOwner` 跨句柄独占，冲突返回 `ErrRoleTaken` |
+| 生命周期 | `Close()` 可与进行中操作并发（`enter/exit/tryFinalize` 延迟解除映射）；`Reset()` 保持游标单调；`Stats()` 零系统调用、`nil` 安全，存活数改由 `ActiveWorkers()` 获取 |
+| 选项与错误 | 新增 `ErrInvalidOption` / `ErrBusy` / `ErrRoleTaken`；`WithForce` 在有存活对端时拒绝重建；名称校验与 `SHM_DIR`；退避 `0`=默认、负数=跳过阶段 |
+| 文件格式 | `Object[T]` 增加 64B 头；队列头升级为 v2（`workerEntry` 32B）。旧文件需 `WithForce(true)` 重建 |
+| 健壮性 | 读到非法帧头/长度返回 `ErrCorrupted` 而非越界；`TryConsumeBatch` 回调 panic 安全；`WriteSlot.Commit()` 返回 `error` |
 
 ---
 
@@ -87,10 +63,10 @@ flowchart TD
     subgraph Support["公共支撑层"]
         POD["pod.go<br/>POD 校验 + reflect.TypeFor + TypeHash"]
         Opts["options.go<br/>分层类型安全 Option / RingOption"]
-        Header["ring_header.go<br/>2560B 缓存行对齐头 + WorkerTable + CRC32"]
+        Header["ring_header.go<br/>512B 缓存行对齐头 + WorkerTable(32B/项) + CRC32"]
         Recovery["ring_recovery.go<br/>Worker 注册 / 活体探测 / 冷热无锁自动恢复"]
         Backoff["backoff.go<br/>三阶段自适应退避 + Context"]
-        Errs["errors.go<br/>17 个 Sentinel Errors"]
+        Errs["errors.go<br/>20 个 Sentinel Errors"]
     end
 
     subgraph Core["底层共享内存挂载与内核锁层"]
@@ -133,7 +109,7 @@ flowchart TD
 
 | 文件 | 职责 |
 |---|---|
-| `errors.go` | 统一定义 17 个 sentinel errors（基于标准库 `errors.New`） |
+| `errors.go` | 统一定义 20 个 sentinel errors（基于标准库 `errors.New`） |
 | `options.go` | 分层类型安全 `Option` 与 `RingOption` 接口、`RecoveryConfig` 及全部选项构造函数 |
 | `pod.go` | `ValidateType[T]()`、`Sizeof[T]()`、`TypeHash[T]()`（POD 校验与跨独立二进制结构哈希） |
 | `region.go` | `Region` 句柄与 `OpenRegion` / `Remove`、`Bytes` / `Size` / `Path` / `Created` / `Reset` / `Flush` / `Close` / `Unlink` |
@@ -146,8 +122,8 @@ flowchart TD
 | `lock_windows.go` | `//go:build windows`：原生句柄级 `LockFileEx` / `UnlockFileEx` 字节范围锁及非阻塞试探判活 |
 | `object.go` | 重构后的 `Object[T]` 与 `New[T](opts ...Option) (*Object[T], error)` |
 | `backoff.go` | `BackoffConfig` 与三阶段自适应退避器（Spin → `runtime.Gosched()` → 指数 Timer + `ctx.Done()`） |
-| `ring_header.go` | 2560B（2.5KB）128B 缓存行对齐共享头、`WorkerTable`、CRC32 校验、初始化状态机、Attach 自动发现与热接管校验 |
-| `ring_recovery.go` | Worker 槽注册/注销、内核字节范围锁活体探测、冷重启全量扫描修复、在线无锁 CAS 恢复与 2ns 极限窗口兜底、`Recover()` 显式入口 |
+| `ring_header.go` | 512B 128B 缓存行对齐共享头（v2）、`WorkerTable`（32B/项，含 MPSC 生产者日志）、CRC32 校验、初始化状态机、Attach 自动发现与热接管校验 |
+| `ring_recovery.go` | Worker 槽注册/注销、内核字节范围锁活体探测、冷重启全量扫描修复、角色仲裁、在线无锁 CAS 恢复、`Recover()` 显式入口 |
 | `ring.go` | `Ring[T]` 对外类型、`NewRing[T]`、`AttachRing[T]`、`WriteSlot[T]`、`ReadSlot[T]`、`RingStats` 及公共调度 |
 | `ring_spsc.go` | `Ring[T]` SPSC 核心实现（普通 Wait-Free + 本地游标缓存；Overwrite 62 位单调状态机 + `owner` 令牌） |
 | `ring_mpmc.go` | `Ring[T]` MPMC 核心实现（2x 步进改进版 Vyukov、安全 `Cancel()`、单 CAS 批量预留、可选 128B 槽位填充、`owner` 令牌） |
@@ -176,7 +152,7 @@ type RingOption interface {
 
 type RecoveryConfig struct {
 	CheckThreshold int           // 默认 64：同一槽位/偏移连续卡滞多少次后触发内核活体探测
-	StallTimeout   time.Duration // 默认 5s：用于 2ns 极限窗口兜底判死阈值（且须同时存在经内核证实已死的 worker）
+	StallTimeout   time.Duration // 已废弃并被忽略：判活只依赖内核锁，不再有基于超时的猜测式恢复
 	MaxWorkers     int           // 默认 128：并发活跃句柄（进程/实例）上限，对应 WorkerTable 槽位数
 }
 ```
@@ -199,7 +175,7 @@ type RecoveryConfig struct {
 | `WithPaddedSlots(padded bool)` | 仅 `RingOption` | `false` | `Ring[T]` MPMC/Overwrite 槽位步长按 128B 缓存行对齐，降低多核伪共享 |
 | `WithBackoff(cfg BackoffConfig)` | 仅 `RingOption` | 默认三阶段参数 | 阻塞读写自旋/让出/休眠参数 |
 | `WithAutoRecover(enabled bool)` | 仅 `RingOption` | `true` | 是否开启基于内核字节范围活体锁的跨进程/跨容器崩溃自动恢复 |
-| `WithRecoveryConfig(cfg RecoveryConfig)` | 仅 `RingOption` | 默认阈值 `64` / `5s` / `128` | 崩溃探测触发阈值、2ns 极限窗口兜底超时与 `MaxWorkers` 槽上限 |
+| `WithRecoveryConfig(cfg RecoveryConfig)` | 仅 `RingOption` | 默认阈值 `64` / `128` | 崩溃探测触发阈值与 `MaxWorkers` 槽上限（`StallTimeout` 已废弃） |
 
 ### 3.2 底层文件字节范围锁布局
 
@@ -291,7 +267,7 @@ func (o *Object[T]) Region() *Region
 
 ## 四、环形无锁队列统一二进制布局与热接管协议（`ring_header.go`）
 
-### 4.1 2560 字节共享头（2.5KB，严格 128B 缓存行对齐）
+### 4.1 共享头 v2（512B 头 + WorkerTable，严格 128B 缓存行对齐）
 
 采用 **128 字节缓存行对齐**（同时兼顾 x86_64 相邻行预取与 Apple Silicon 128B 缓存行），彻底隔离只读元数据、生产热行、消费热行、诊断分配行与冷路径 `WorkerTable`。所有 64 位原子字段偏移严格 8B/128B 对齐，兼容 32 位平台。
 
@@ -299,7 +275,7 @@ func (o *Object[T]) Region() *Region
 +-------------------------------------------------------------------+ 0x000
 | CL 0 (128B): 不可变元数据 + 初始化状态 + 校验和                       |
 |   Magic[8]           : "SHMRING\0" (Ring[T]) / "SHMBYTE\0"        |
-|   Version(u32)       : 1                                          |
+|   Version(u32)       : 2                                          |
 |   Kind(u32)          : 1=Ring, 2=ByteRing                         |
 |   Mode(u32)          : 1=SPSC, 2=MPSC, 3=MPMC                     |
 |   Flags(u32)         : bit0=Overwrite, bit1=PaddedSlots,          |
@@ -313,7 +289,7 @@ func (o *Object[T]) Region() *Region
 |   ElemSize(u64)      : Ring[T] 元素大小 / ByteRing maxMessageSize  |
 |   ElemAlign(u64)     : 元素对齐字节数                               |
 |   SlotStride(u64)    : 槽位实际跨度字节数                           |
-|   DataOffset(u64)    : 2560 (0xA00, 严格 128B 对齐)                |
+|   DataOffset(u64)    : 4608 (0x1200, 默认 MaxWorkers, 128B 对齐)   |
 |   TotalSize(u64)     : 映射文件总字节数                             |
 |   TypeHash(u64)      : Ring[T] 的结构布局哈希（ByteRing 为 0）       |
 |   Checksum(u32)      : CL0 元数据区 IEEE CRC32 (Checksum/State置0) |
@@ -322,12 +298,15 @@ func (o *Object[T]) Region() *Region
 | CL 1 (128B): Producer 热缓存行                                     |
 |   Tail(atomic.u64)                                                |
 |   Dropped(atomic.u64)   // Overwrite 模式累计被淘汰消息数           |
-|   Padding[112]                                                    |
+|   ProducerOwner(atomic.u64) // SPSC 生产者角色持有者 token(0=空闲)  |
+|   Padding[104]                                                    |
 +-------------------------------------------------------------------+ 0x100 (256)
 | CL 2 (128B): Consumer 热缓存行                                     |
 |   Head(atomic.u64)                                                |
 |   Recovered(atomic.u64) // 崩溃自动恢复累计修复的槽位/帧数           |
-|   Padding[112]                                                    |
+|   ConsumerOwner(atomic.u64) // SPSC/MPSC 消费者角色持有者 token     |
+|   ConsClaimPos/ConsClaimSize(atomic.u64) // MPSC 消费者清理日志     |
+|   Padding[88]                                                     |
 +-------------------------------------------------------------------+ 0x180 (384)
 | CL 3 (128B): Worker 分配器与诊断缓存行                              |
 |   NextWorkerEpoch(atomic.u64) // 每次注册原子递增，拼装 ownerToken   |
@@ -335,15 +314,16 @@ func (o *Object[T]) Region() *Region
 |   CreatorPID(i64)                                                 |
 |   Padding[104]                                                    |
 +-------------------------------------------------------------------+ 0x200 (512)
-| WorkerTable (2048B = 128 × 16B，冷路径专用，热路径永不访问)          |
-|   entries[MaxWorkers]: { Token atomic.Uint64, PID int64 }         |
+| WorkerTable (4096B = 128 × 32B，冷路径专用，热路径永不访问)          |
+|   entries[MaxWorkers]: { Token, PID, ClaimPos, ClaimSize }        |
+|   ClaimPos/ClaimSize: MPSC 生产者在途 Tail 预留日志(Size=0 表示无) |
 |   注：若自定义 MaxWorkers != 128，DataOffset 按 128B 向上对齐计算    |
-+-------------------------------------------------------------------+ 0xA00 (2560)
-| Data Area (起始偏移 2560 = 20 × 128B，长度 TotalSize - DataOffset)  |
++-------------------------------------------------------------------+ 0x1200 (4608)
+| Data Area (起始偏移 4608 = 36 × 128B，长度 TotalSize - DataOffset)  |
 +-------------------------------------------------------------------+ TotalSize
 ```
 
-> **性能隔离原则**：`WorkerTable` 位于独立区域（`0x200..0x9FF`），与 CL1（`Tail`）、CL2（`Head`）以及 `Data Area` 完全隔离。只要没有发生卡滞，正常读写的**热路径永远不触碰 `WorkerTable` 与字节范围锁**。
+> **性能隔离原则**：`WorkerTable` 位于独立区域（默认 `0x200..0x11FF`），与 CL1（`Tail`）、CL2（`Head`）以及 `Data Area` 完全隔离。只要没有发生卡滞，正常读写的**热路径永远不触碰 `WorkerTable` 与字节范围锁**。
 
 ### 4.2 热接管校验、自动发现与 `WithForce(true)` 语义
 
@@ -352,12 +332,14 @@ func (o *Object[T]) Region() *Region
   2. 若 `created == false`：校验 `Magic`、`Version`、`Endian`、`State == StateReady`、`CRC32`、`TotalSize == fileSize`、`Kind`、`Mode`、`Flags`、`MaxWorkers`、`Capacity`、`SlotCount`、`ElemSize`、`ElemAlign`、`SlotStride`、`TypeHash`。
   3. 任意校验不通过：
      - `!force`：返回 `ErrCorrupted`（Magic/CRC32/State 异常）或 `ErrLayoutMismatch`（字段布局/模式/容量/哈希冲突）。
-     - `force`：按期望参数原地强制清零重建（如需改变文件大小则先 `truncate(0)` 再扩至新 `TotalSize`）并置 `State = Ready`。
+     - `force`：先通过 Byte `1` 排他试探确认**没有其它存活句柄**（否则返回 `ErrBusy`，避免截断仍被映射的文件导致对端 `SIGBUS`；`Region`/`Object[T]` 同理），再按期望参数原地强制清零重建（如需改变文件大小则先 `truncate(0)` 再扩至新 `TotalSize`）并置 `State = Ready`。
   4. **完全匹配**：保留 `Head`、`Tail`、`Dropped`、`Recovered` 与全部未消费数据；若开启 `AutoRecover`，同时在 Byte `1` 执行冷重启试探锁（见 8.1），若 0 存活对端则当场完成崩溃残留修复。
   5. 登记自身 Worker 槽位并持有对应的内核字节锁（Byte `1` 共享锁 + Byte `1+workerSlot` 排他锁）；所有槽位均被存活进程占满时返回 `ErrTooManyWorkers`。
+- **`Object[T]` 64B 头**：`Magic`、`Version`、`State`、`TypeHash`、`Size`；挂载时校验，防止以不同 `T` 或非 `Object` 文件静默重解释字节。
+- **路径与名称**：名称必须是不含 `..`、非绝对路径、无 NUL 的本地相对路径，否则返回 `ErrInvalidOption`；默认目录可由环境变量 `SHM_DIR` 覆盖。
 - **自动发现 Attach 模式**：
   - 提供便利入口 `AttachRing[T](opts ...RingOption) (*Ring[T], error)` 与 `AttachByteRing(opts ...RingOption) (*ByteRing, error)`（内部强制启用 `WithOpenOnly(true)`）。
-  - 流程：先读取文件前 `2560B` 头（或先读 `128B` CL0 获取 `DataOffset`/`TotalSize` 再校验）→ 自动发现 `Capacity` / `Mode` / `Flags` / `MaxWorkers` / `SlotCount` / `ElemSize` / `TotalSize` → 若调用方同时显式传入了冲突的 Option（如显式 `WithMode(ModeMPMC)` 但头里是 `ModeSPSC`）仍严格返回 `ErrLayoutMismatch` → 对 `Ring[T]` 额外校验 `TypeHash[T]()` → 映射完整 `TotalSize` 区域。
+  - 流程：先读取文件前 `512B` 头（或先读 `128B` CL0 获取 `DataOffset`/`TotalSize` 再校验）→ 自动发现 `Capacity` / `Mode` / `Flags` / `MaxWorkers` / `SlotCount` / `ElemSize` / `TotalSize` → 若调用方同时显式传入了冲突的 Option（如显式 `WithMode(ModeMPMC)` 但头里是 `ModeSPSC`）仍严格返回 `ErrLayoutMismatch` → 对 `Ring[T]` 额外校验 `TypeHash[T]()` → 映射完整 `TotalSize` 区域。
 
 ---
 
@@ -400,7 +382,8 @@ func (r *Ring[T]) Peek(ctx context.Context) (ReadSlot[T], error)
 //   func (s *ReadSlot[T]) Release()
 
 // 5. 状态、恢复与生命周期
-func (r *Ring[T]) Stats() RingStats   // Len, Cap, Head, Tail, Dropped, Recovered, ActiveWorkers, Mode, Overwrite, MaxMessageSize
+func (r *Ring[T]) Stats() RingStats   // Len, Cap, Head, Tail, Dropped, Recovered, Mode, Overwrite, MaxMessageSize（零系统调用，nil/已关闭安全）
+func (r *Ring[T]) ActiveWorkers() int // 探测内核锁统计存活句柄数
 func (r *Ring[T]) Recover() (int, error) // 显式触发一次死 Worker 扫描与无锁修复，返回本次修复槽位数
 func (r *Ring[T]) Reset() error       // 仅重置 Head/Tail/Dropped/Recovered/本地缓存与数据区并重建槽位 seq，保留 Header 与 WorkerTable
 func (r *Ring[T]) Flush() error
@@ -424,7 +407,7 @@ func (r *Ring[T]) Unlink() error
 2. **SPSC Overwrite 模式（62 位单调状态机 + `owner` 令牌，`ring_spsc.go`）**：
    - **槽位结构**：`{ seq atomic.Uint64, owner atomic.Uint64, value T }`（`owner` 与 `seq` 处于同一缓存行）。
    - **槽位编码**：`seq = pos*4 + state`（62 位单调序号免疫 ABA），四种状态：`stateFree = 0`、`stateReady = 1`、`stateReading = 2`、`stateEvicting = 3`。
-   - **`owner` 令牌写入**：写/读抢占成功后执行 1 次本地独占缓存行 `slot.owner.Store(myToken)`（`myToken = (epoch << 8) | slotIdx`，~1–2ns，0 额外 CAS）；释放前 `slot.owner.Store(0)`。
+   - **owner-first 令牌**：开启 `AutoRecover` 时，槽位的每次状态迁移都在持有 `owner` 的前提下进行（先 `owner.CAS(0, myToken)`，最后一次迁移完成后才 `owner.Store(0)`），崩溃进程必然在其正在修改的槽位上留下 token，存活方据此精确修复（`recoverSlot`）。下文"写 `owner`"均指该前置 CAS。
    - **消费端释放顺序（保证 `tail - head <= cap` 强不变式）**：
      1. 读 `h = head.Load()`，尝试 `slot[h & mask].seq.CompareAndSwap(h*4 + Ready, h*4 + Reading)`，成功后写 `owner = myToken`。
      2. 拷贝数据（或零拷贝交由 `ReadSlot[T]` 持有）。
@@ -439,7 +422,7 @@ func (r *Ring[T]) Unlink() error
      - `seq == 2*pos`：空闲可写
      - `seq == 2*pos + 1`：已提交有效数据
      - `seq == 2*pos + 2`：跳过槽位（生产者 `Reserve` 后 `Cancel()` 或**崩溃自动恢复跳过**，因 `cap >= 2`，下一轮同槽位 `2*(pos+cap) >= 2*pos + 4` 永不冲突）
-   - **所有权记录**：生产者 CAS 抢占 `tail` 或消费者 CAS 抢占 `head` 成功后，执行 1 次本地独占缓存行 `slot.owner.Store(myToken)`（与 `seq` 同行，~1–2ns，0 额外 CAS）；发布/归还前清零 `owner`。
+   - **所有权记录（owner-first）**：生产者/消费者先 `slot.owner.CAS(0, myToken)` 持有槽位，再推进 `tail`/`head` 与 `seq`；发布/归还完成后才清零 `owner`。因此任何"进行中"状态都带有有效 owner，不存在旧设计中"抢占游标后、写 owner 前"的无主窗口。
    - **单 CAS 批量预留**：`TryPushBatch` 预先扫描最多 `k` 个连续空闲槽位后执行**一次** `tail.CompareAndSwap(t, t+k)` 独占整批槽位，再逐个写入并发布 `seq`；`TryPopBatch` 对称处理。
 
 ---
@@ -545,20 +528,25 @@ type BackoffConfig struct {
 }
 ```
 
+字段为 `0` 时取默认值；`SpinCount`/`YieldCount` 为负数表示跳过该阶段。
+
 休眠阶段复用单个 `time.Timer`（及时 `Stop()` 防泄漏）并通过 `select { case <-ctx.Done(): return ctx.Err(); case <-timer.C: }` 确保取消与超时立即响应。
 
-### 7.2 17 个 Sentinel Errors（`errors.go`）
+### 7.2 20 个 Sentinel Errors（`errors.go`）
 
 | 错误变量 | 触发语义 |
 |---|---|
 | `ErrInvalidType` | `Object[T]` / `Ring[T]` 类型包含指针/引用类型等非 POD 字段，或为空/零尺寸类型 |
-| `ErrInvalidSize` | 尺寸为 0 或负值、容量非 2 的幂或过小、32 位溢出、参数组合冲突、既有文件大小不匹配（`!force`） |
+| `ErrInvalidSize` | 尺寸为 0 或负值、容量非 2 的幂或过小、32 位溢出、既有文件大小不匹配（`!force`）、负数预留、`CommitLen` 越界 |
+| `ErrInvalidOption` | 非法名称、`nil` Finder、`CreateOnly`+`OpenOnly`、`ReadOnly`+`Force`、非法模式/Overwrite 组合、`MaxWorkers` 超限、匿名类型缺少 `WithName` |
+| `ErrBusy` | `WithForce(true)` 需要重建但仍有其它存活句柄挂载 |
+| `ErrRoleTaken` | SPSC 生产/消费角色或 MPSC 消费角色已被其它存活句柄持有 |
 | `ErrSystemCall` | 底层 OS 系统调用失败（`open`、`fstat`、`ftruncate`、`mmap`、`msync`、`munmap`、`LockFileEx`、`fcntl` 等） |
 | `ErrClosed` | 对已 `Close()` 的 `Region` / `Object[T]` / `Ring[T]` / `ByteRing` 执行读写、Flush、Reset 或 Recover |
 | `ErrReadOnly` | 对 `WithReadOnly(true)` 映射执行写操作、`Reset()` 或 `Flush()` |
 | `ErrAlreadyExists` | 使用 `WithCreateOnly(true)` 但目标共享内存文件已存在 |
 | `ErrNotFound` | 使用 `WithOpenOnly(true)` 或 `Attach*` 但目标共享内存文件不存在 |
-| `ErrCorrupted` | 共享队列 Header 魔数、版本、字节序、`State` 或 CRC32 校验失败 |
+| `ErrCorrupted` | 共享队列/Object Header 魔数、版本、字节序、`State` 或 CRC32 校验失败；读到非法帧头或超过 `MaxMessageSize()` 的存储长度 |
 | `ErrLayoutMismatch` | 队列 `Kind`、`Mode`、`Flags`、`MaxWorkers`、`Capacity`、`SlotCount`、`ElemSize`、`ElemAlign`、`SlotStride` 或 `TypeHash` 不匹配 |
 | `ErrFull` | 非阻塞写（`TryPush` / `TryReserve`）时队列已满 |
 | `ErrEmpty` | 非阻塞读（`TryPop` / `TryPeek`）时队列为空 |
@@ -600,10 +588,16 @@ type BackoffConfig struct {
    | **`Ring[T]` / `ByteRing` `ModeSPSC + Overwrite`** | 卡在 `Reading` 或 `Evicting` | 确认对端已死 → 无锁 `head.CAS(h, h+1)` + `slot.seq.CAS` 释放并清 `owner`；`Recovered++` |
    | **`ByteRing` `ModeMPSC`** | 卡在 `FrameWriting` | 读 `Word0` 的 `frameSize` 与 `Word1` 的 `ownerToken` → 确认已死 → 无锁 CAS 标为 `FrameSkipped`、清零推进，`Recovered++`，**完全不丢后续正常消息** |
 
-   - **2ns 极限窗口兜底**：存在极窄理论窗口——进程在 CAS 抢占游标后、写入 `ownerToken` 指令（~1–2ns）前被 `SIGKILL`，此时槽位 `owner == 0`。仅当**同时满足**以下两个条件时才触发兜底：
-     1. 同一 `pos`/偏移连续卡滞超过 `StallTimeout`（默认 `5s`）；
-     2. 扫描 `WorkerTable` 发现**至少存在一个经内核字节锁证实已死的活跃注册 worker**。
-     - 满足时：MPMC 执行跳过/归还 CAS；MPSC 在确认无后续活跃帧后安全推进/重置游标。**绝不误伤存活但慢速的零拷贝 `Peek`/`Reserve` 持有者。**
+   - **owner-first 精确修复（取代旧的 `StallTimeout` 兜底）**：固定槽模式下所有状态迁移都在持有 `owner` 时完成，因此不存在无主的"进行中"槽位。`recoverSlot` 先将死者 token CAS 为自身 token 再按状态修复：
+     - MPMC 生产中（`seq == 2*pos`）→ 标记跳过；消费中（`seq == 2*pos+1`）→ 归还空闲槽位。
+     - Overwrite `Reading` 死亡 → 若 `Head ≤ pos` 则恢复为 `Ready` **重新投递**（At-Least-Once），否则释放；`Evicting` 死亡 → 代为完成淘汰；已发布的 `Ready` 不受影响。
+     - 判活只依赖内核锁，**不存在基于超时的猜测式恢复**，`RecoveryConfig.StallTimeout` 已废弃并被忽略。
+   - **MPSC 日志**：
+     - 生产者在 `Tail` CAS **之前**写 `workerEntry.ClaimPos/ClaimSize`，写出 `FrameWriting` 帧头（含 `ownerToken`）后清除；`ErrFull` 时同样清除。若生产者在 CAS 后、写帧头前崩溃，`Head` 处会出现 `Free` 空洞：仅由**消费者在 Head 处**（`recoverMPSCFreeAt`）或**冷重启修复**依据已死 worker 的日志重建为 `FrameSkipped`；多个日志冲突时用跨度一致性启发式消歧，仍有歧义则不动作。显式 `Recover()` 只修复 `FrameWriting`，**从不**伪造 `Free` 帧头（陈旧日志可能在 Head 之后写入垃圾头）。
+     - 消费者在清零帧并推进 `Head` 前写 `ConsClaimPos/ConsClaimSize`，继任消费者（或冷修复）据此完成清零与推进。
+     - 冷修复（`coldRepairMPSC`）：结算日志 → 游标合法性检查 → 自 `Head` 遍历帧，必要时按日志重建或在不可解析处截断。
+   - **角色仲裁**：开启 `AutoRecover` 时，SPSC 生产/消费与 MPSC 消费角色记录在 `ProducerOwner`/`ConsumerOwner`，句柄首次执行对应方向操作时 CAS 认领；持有者存活则返回 `ErrRoleTaken`，持有者已死（内核锁可抢）则接管。未开启 `AutoRecover` 时无法仲裁，由调用方保证。
+   - **生命周期**：`Reset()` 将 `Head` 推进到 `Tail` 并清零数据区（游标单调，对端缓存仍有效）；`Close()` 通过 `enter/exit` 引用计数与 `tryFinalize` 将解除映射延迟到最后一个进行中操作返回。
 
 #### 各模式崩溃行为总览
 
@@ -612,7 +606,7 @@ type BackoffConfig struct {
 | **初始化写 Header** | 任意 | OS 自动释放 Byte `0` 锁；后来者见 `State != Ready` 自动安全重建 |
 | **`ModeSPSC`（普通）** | 1 生产 + 1 消费 | 原本即 100% 免疫，零丢失/重启自动接续 |
 | **`ModeSPSC`（Overwrite）** | 1 生产 + 1 消费 | **自动恢复**：冷重启或在线检测对端已死后无锁释放被钉槽位，不再永久卡死 |
-| **`ByteRing` `ModeMPSC`** | N 生产 + 1 消费 | **自动恢复**：悬空帧按 `frameSize` 标 `FrameSkipped` 跳过，不阻塞后续正常生产者 |
+| **`ByteRing` `ModeMPSC`** | N 生产 + 1 消费 | **自动恢复**：悬空帧按 `frameSize` 标 `FrameSkipped` 跳过；未写出帧头的空洞依据生产者日志重建；消费者中途崩溃由清理日志补完 |
 | **`ModeMPMC`** | N 生产 × 多协程 + M 消费 × 多协程 | **自动恢复**：死生产者槽位标 `2*pos+2` 跳过，死消费者槽位归还 `2*(pos+cap)`，业务零停滞 |
 
 ---
@@ -646,7 +640,7 @@ type BackoffConfig struct {
 5. **批量读写原子摊销**：SPSC 批量至多 2 次连续 `copy` + **1 次**原子 `Store`；MPMC 批量预扫描后 **1 次** `CAS(pos, pos+k)` 独占整批槽位，将跨核原子开销摊销至 `1/N`。
 6. **零拷贝借用接口**：`Reserve`/`Commit`、`Peek`/`Release` 以及 `ByteRing.TryConsumeBatch` 直接暴露共享内存连续切片/指针，消除大结构体与大报文二次拷贝及 GC 压力。
 7. **可选 128B 槽位对齐（`WithPaddedSlots(true)`）**：MPMC 多核高频争用场景下避免相邻槽位落在同一缓存行导致的伪共享乒乓。
-8. **`unsafe.Add` 无边界检查索引**：初始化校验后通过 `unsafe.Add(basePtr, idx*slotStride)` 寻址，配合 `slot.owner` 与 `slot.seq` 同缓存行布局，确保单次所有权标记仅花费 ~1–2ns（0 额外 CAS）。
+8. **`unsafe.Add` 无边界检查索引**：初始化校验后通过 `unsafe.Add(basePtr, idx*slotStride)` 寻址，配合 `slot.owner` 与 `slot.seq` 同缓存行布局，所有权标记与 `seq` 同缓存行，owner CAS 只触碰本槽位已独占的缓存行。
 9. **零后台心跳协程**：无定时器、无 goroutine 泄漏、无 GC STW 干扰，库自身常驻 CPU 开销为 **0%**。
 
 #### 各队列热路径开销矩阵（正常非卡滞路径）
@@ -680,7 +674,7 @@ type BackoffConfig struct {
 确认进入编码阶段后，按以下 5 步实施与验收：
 
 1. **工程配置、底层挂载与跨平台字节锁重构**：修正 `go.mod`（`module github.com/eslizn/shm`、移除 `github.com/pkg/errors`），实现 `errors.go`、`options.go`、`pod.go`、`region.go`、`region_unix.go`、`region_linux.go`、`region_other_unix.go`、`region_windows.go`、`lock_linux.go`、`lock_other_unix.go`、`lock_windows.go`、`object.go`。
-2. **队列公共支撑层与崩溃自动恢复引擎**：实现 `backoff.go`、`ring_header.go`（2560B 缓存行对齐头、`WorkerTable`、CRC32、`Attach*` 自动发现与热接管校验）、`ring_recovery.go`（Worker 槽注册/注销、内核活体探活、冷重启修复、在线无锁 CAS 恢复与 2ns 极限窗口兜底）。
+2. **队列公共支撑层与崩溃自动恢复引擎**：实现 `backoff.go`、`ring_header.go`（512B 缓存行对齐头 v2、`WorkerTable`、CRC32、`Attach*` 自动发现与热接管校验）、`ring_recovery.go`（Worker 槽注册/注销、内核活体探活、角色仲裁、冷重启修复与在线无锁 CAS 恢复）。
 3. **定长泛型无锁队列 `Ring[T]`**：实现 `ring.go`、`ring_spsc.go`（普通 + 62 位 Overwrite + `owner`）、`ring_mpmc.go`（2x 步进 Vyukov + 安全 `Cancel()` + 单 CAS 批量 + `owner`）。
 4. **字节消息无锁队列 `ByteRing`**：实现 `bytering.go`、`bytering_spsc.go`（8B 对齐变长帧 + Overwrite 固定槽位）、`bytering_mpsc.go`（16B 对齐 Aeron 变长帧 + `ownerToken` + `FrameSkipped` + `clear()`）、`bytering_mpmc.go`（运行时定长槽位 2x Vyukov + `owner`）。
 5. **全量验证与文档更新**：

@@ -16,6 +16,8 @@ type Region struct {
 	readOnly    bool
 	syncOnClose bool
 	closed      atomic.Bool
+	finalized   atomic.Bool
+	active      atomic.Int64 // in-flight Reset/Flush calls; the last one out finalizes a pending Close
 	lock        fileLock
 
 	// Unix-specific fd (unused / -1 when managed by inodeLockTable or closed).
@@ -35,7 +37,7 @@ func OpenRegion(size int64, opts ...Option) (*Region, error) {
 	if err := opt.validate(""); err != nil {
 		return nil, err
 	}
-	return openRegionWithInit(opt.finder(opt.name), size, opt, false, nil)
+	return openRegionWithInit(opt.finder(opt.name), size, opt, nil)
 }
 
 // Remove unlinks the backing shared memory file for the given logical name.
@@ -91,11 +93,37 @@ func (r *Region) Created() bool {
 	return r.created
 }
 
+// enter registers an in-flight operation. It fails with ErrClosed once Close has been called.
+func (r *Region) enter() bool {
+	r.active.Add(1)
+	if r.closed.Load() {
+		r.exit()
+		return false
+	}
+	return true
+}
+
+func (r *Region) exit() {
+	if r.active.Add(-1) == 0 && r.closed.Load() {
+		_ = r.tryFinalize()
+	}
+}
+
+// tryFinalize unmaps and releases resources exactly once, after Close was called and
+// no operation is in flight.
+func (r *Region) tryFinalize() error {
+	if r.active.Load() != 0 || !r.finalized.CompareAndSwap(false, true) {
+		return nil
+	}
+	return platformClose(r)
+}
+
 // Reset zeroes the entire mapped region in place without heap allocation.
 func (r *Region) Reset() error {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter() {
 		return ErrClosed
 	}
+	defer r.exit()
 	if r.readOnly {
 		return ErrReadOnly
 	}
@@ -105,9 +133,10 @@ func (r *Region) Reset() error {
 
 // Flush synchronously persists dirty pages to the backing file.
 func (r *Region) Flush() error {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter() {
 		return ErrClosed
 	}
+	defer r.exit()
 	if r.readOnly {
 		return ErrReadOnly
 	}
@@ -115,7 +144,9 @@ func (r *Region) Flush() error {
 }
 
 // Close unmaps the region and releases any associated locks and file descriptors.
-// Close is safe to call multiple times (idempotent).
+// Close is safe to call multiple times (idempotent) and concurrently with Reset/Flush:
+// if an operation is still in flight, unmapping is deferred until it returns.
+// Slices previously obtained from Bytes must not be used after Close.
 func (r *Region) Close() error {
 	if r == nil {
 		return nil
@@ -123,7 +154,7 @@ func (r *Region) Close() error {
 	if !r.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	return platformClose(r)
+	return r.tryFinalize()
 }
 
 // Unlink removes the backing shared memory file without closing this handle.

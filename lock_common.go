@@ -1,5 +1,7 @@
 package shm
 
+import "fmt"
+
 const (
 	// lockBaseOffset places all kernel byte-range locks far beyond EOF.
 	// Both POSIX fcntl and Windows LockFileEx permit locking offsets beyond EOF.
@@ -28,4 +30,21 @@ type fileLock interface {
 	isWorkerAlive(slot int) (bool, error)
 
 	close() error
+}
+
+// envShmDir overrides the base directory used by the default Finder on every platform.
+const envShmDir = "SHM_DIR"
+
+// ensureExclusiveAccess verifies that no other live handle (in this or any other process)
+// currently maps the file, by briefly taking the global lock exclusively. It must be called
+// while holding the init lock and before this handle takes the global lock shared.
+func ensureExclusiveAccess(lk fileLock) error {
+	alone, err := lk.tryLockGlobalExclusive()
+	if err != nil {
+		return err
+	}
+	if !alone {
+		return fmt.Errorf("%w: refusing to rebuild a mapping attached by another live handle", ErrBusy)
+	}
+	return lk.unlockGlobal()
 }

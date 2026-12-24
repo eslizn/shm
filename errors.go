@@ -5,8 +5,15 @@ import "errors"
 var (
 	// ErrInvalidType is returned when a type contains pointers/references or is zero-sized.
 	ErrInvalidType = errors.New("shm: invalid type")
-	// ErrInvalidSize is returned for zero/negative sizes, invalid capacities, option conflicts, or size mismatches.
+	// ErrInvalidSize is returned for zero/negative sizes, invalid capacities, or size mismatches.
 	ErrInvalidSize = errors.New("shm: invalid size")
+	// ErrInvalidOption is returned for invalid names, nil finders, unknown modes, or conflicting options.
+	ErrInvalidOption = errors.New("shm: invalid option")
+	// ErrBusy is returned when WithForce would rebuild a mapping that is still attached by another live handle.
+	ErrBusy = errors.New("shm: mapping is in use")
+	// ErrRoleTaken is returned when an SPSC producer/consumer (or MPSC consumer) role is already held
+	// by another live handle.
+	ErrRoleTaken = errors.New("shm: role is held by another live handle")
 	// ErrSystemCall wraps underlying OS system call failures.
 	ErrSystemCall = errors.New("shm: system call failed")
 	// ErrClosed is returned when operating on a closed handle.

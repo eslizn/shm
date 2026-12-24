@@ -10,6 +10,9 @@ import (
 const defaultPreallocate = false
 
 func defaultFinder(name string) string {
+	if dir := os.Getenv(envShmDir); dir != "" {
+		return filepath.Join(dir, name)
+	}
 	return filepath.Join(os.TempDir(), name)
 }
 

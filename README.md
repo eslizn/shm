@@ -163,7 +163,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/eslizn/shm"
 )
@@ -175,7 +174,6 @@ func main() {
 		shm.WithAutoRecover(true), // 默认已开启
 		shm.WithRecoveryConfig(shm.RecoveryConfig{
 			CheckThreshold: 64,
-			StallTimeout:   5 * time.Second,
 			MaxWorkers:     128,
 		}),
 	)
@@ -210,7 +208,7 @@ func main() {
 | `ByteRing` + `ModeMPSC` | Aeron 风格 16B 对齐变长帧 | Lock-Free，MPSC | 否 | `cap/2 - 16`（上限 `256MB-16`） | **字节数** |
 | `ByteRing` + `ModeMPMC` | 固定槽位 2x Vyukov | Lock-Free，MPMC | 否 | `WithMaxMessageSize`（默认 4096） | **槽位数** |
 
-> `ModeSPSC` 为保持极致延迟不加跨进程写锁，调用方须确保同一时刻仅有 1 个生产者写、1 个消费者读；存在多写或多读时请使用 `ModeMPSC` 或 `ModeMPMC`。
+> **角色独占**：开启 `WithAutoRecover`（默认）时，`ModeSPSC` 的生产者/消费者角色与 `ModeMPSC` 的消费者角色在所有挂载句柄间独占——句柄首次执行对应方向的操作时认领角色，其它存活句柄再执行同方向操作返回 `ErrRoleTaken`；持有者 `Close()` 或进程崩溃后角色自动释放/被接管。同一句柄内的单生产者/单消费者约束仍由调用方保证（同一句柄不要从多个 goroutine 并发写或并发读）。关闭 `WithAutoRecover` 时无法仲裁角色，完全由调用方保证。
 
 ## API 速查
 
@@ -223,18 +221,22 @@ func main() {
 
 ### 环形无锁队列
 
-- **`Ring[T]`**：`NewRing[T](capacity, opts...)`、`AttachRing[T](opts...)`、`TryPush`、`TryPop`、`Push(ctx, v)`、`Pop(ctx)`、`TryPushBatch`、`TryPopBatch`、`TryReserve`、`Reserve(ctx)`、`TryPeek`、`Peek(ctx)`、`Recover()`、`Stats()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
-  - 零拷贝值句柄：`WriteSlot[T]`（`Valid()`、`Value()`、`Commit()`、`Cancel()`）、`ReadSlot[T]`（`Valid()`、`Value()`、`Release()`）—— 24B 值句柄零堆分配，创建后请勿值拷贝，跨函数请传指针
-- **`ByteRing`**：`NewByteRing(bufferBytes, opts...)`、`AttachByteRing(opts...)`、`MaxMessageSize()`、`TryPush`、`Push(ctx, msg)`、`TryPushBatch`、`TryPop(dst)`、`Pop(ctx, dst)`、`TryPopAlloc()`、`PopAlloc(ctx)`、`TryPopBatch(maxCount)`、`TryConsumeBatch(maxCount, fn)`、`TryReserve(size)`、`Reserve(ctx, size)`、`TryPeek()`、`Peek(ctx)`、`Recover()`、`Stats()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
+- **`Ring[T]`**：`NewRing[T](capacity, opts...)`、`AttachRing[T](opts...)`、`TryPush`、`TryPop`、`Push(ctx, v)`、`Pop(ctx)`、`TryPushBatch`、`TryPopBatch`、`TryReserve`、`Reserve(ctx)`、`TryPeek`、`Peek(ctx)`、`Recover()`、`Stats()`、`ActiveWorkers()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
+  - 零拷贝值句柄：`WriteSlot[T]`（`Valid()`、`Value()`、`Commit() error`、`Cancel()`）、`ReadSlot[T]`（`Valid()`、`Value()`、`Release()`）—— 24B 值句柄零堆分配，创建后请勿值拷贝，跨函数请传指针
+- **`ByteRing`**：`NewByteRing(bufferBytes, opts...)`、`AttachByteRing(opts...)`、`MaxMessageSize()`、`TryPush`、`Push(ctx, msg)`、`TryPushBatch`、`TryPop(dst)`、`Pop(ctx, dst)`、`TryPopAlloc()`、`PopAlloc(ctx)`、`TryPopBatch(maxCount)`、`TryConsumeBatch(maxCount, fn)`、`TryReserve(size)`、`Reserve(ctx, size)`、`TryPeek()`、`Peek(ctx)`、`Recover()`、`Stats()`、`ActiveWorkers()`、`Reset()`、`Flush()`、`Close()`、`Unlink()`
   - 零拷贝值句柄：`WriteReservation`（`Valid()`、`Bytes()`、`Commit()`、`CommitLen(n)`、`Cancel()`）、`ReadView`（`Valid()`、`Bytes()`、`Release()`）—— 40B 值句柄零堆分配（三下标切片 `cap == len`），创建后请勿值拷贝，跨函数请传指针
+- **生命周期语义**：
+  - `Stats()` 不发起系统调用，对 `nil` / 已关闭句柄安全（仅返回静态字段）；存活句柄数改由 `ActiveWorkers()` 获取（会探测内核锁）。
+  - `Reset()` 丢弃全部未消费数据、清零计数与数据区，但**保持游标单调**（Head 推进到 Tail），因此其它挂载句柄的本地游标缓存依然有效；不得与进行中的读写并发，本句柄存在未提交预留/未释放借用时返回 `ErrAlreadyReserved` / `ErrAlreadyPinned`。
+  - `Close()` 可与其它 goroutine 上进行中的操作并发：解除映射会延迟到最后一个进行中的操作返回，之后的操作一律返回 `ErrClosed`。
 
 ### Option 选项
 
 | 选项 | 适用范围 | 默认值 | 说明 |
 |---|---|---|---|
 | `WithName(name)` | 通用 | 类型名（具名 `T`） | 共享内存逻辑名称（匿名类型 / `Region` / `ByteRing` 必填） |
-| `WithFinder(fn)` | 通用 | 平台默认路径 | 自定义路径映射函数（传入 `nil` 返回错误） |
-| `WithForce(bool)` | 通用 | `false` | 尺寸/头/布局不匹配或损坏时强制清零重建（完全匹配时保留数据） |
+| `WithFinder(fn)` | 通用 | 平台默认路径（可用环境变量 `SHM_DIR` 覆盖目录） | 自定义路径映射函数（传入 `nil` 返回 `ErrInvalidOption`）；名称必须是不含 `..` 的本地相对路径 |
+| `WithForce(bool)` | 通用 | `false` | 尺寸/头/布局不匹配或损坏时强制清零重建（完全匹配时保留数据）；仍有其它存活句柄挂载时拒绝重建并返回 `ErrBusy` |
 | `WithPerm(mode)` | 通用 | `0600` | Unix 文件权限；显式指定且新建时自动补 `fchmod` 避开 `umask` |
 | `WithSyncOnClose(bool)` | 通用 | `false` | `Close()` 时是否强制同步刷盘 |
 | `WithPreallocate(bool)` | 通用 | Linux `true` | Linux 创建/扩容时调用 `fallocate` 预分配（不支持的 FS 自动降级） |
@@ -246,27 +248,30 @@ func main() {
 | `WithMaxMessageSize(n)` | 仅队列 | 固定槽 `4096` / 变长自动 | `ByteRing` 单条消息载荷上限 |
 | `WithSlotCount(n)` | 仅队列 | 自动折算 | 固定槽位 `ByteRing` 显式覆盖槽位数（2 的幂 ≥ 2） |
 | `WithPaddedSlots(bool)` | 仅队列 | `false` | 槽位按 128B 缓存行对齐，缓解多核伪共享 |
-| `WithBackoff(cfg)` | 仅队列 | `32/16/50µs/1ms` | 三阶段自适应退避（Spin → `Gosched` → 指数 Timer + `ctx`） |
+| `WithBackoff(cfg)` | 仅队列 | `32/16/50µs/1ms` | 三阶段自适应退避（Spin → `Gosched` → 指数 Timer + `ctx`）；字段为 `0` 取默认值，`SpinCount`/`YieldCount` 为负数表示跳过该阶段 |
 | `WithAutoRecover(bool)` | 仅队列 | `true` | 是否开启基于内核字节范围活体锁的崩溃自动恢复 |
-| `WithRecoveryConfig(cfg)` | 仅队列 | `64 / 5s / 128` | `CheckThreshold`、`StallTimeout`、`MaxWorkers`（`Attach*` 传 `0` 自动继承） |
+| `WithRecoveryConfig(cfg)` | 仅队列 | `64 / 128` | `CheckThreshold`、`MaxWorkers`（`Attach*` 传 `0` 自动继承）；`StallTimeout` 已废弃并被忽略（判活只依赖内核锁，不再有基于超时的猜测式恢复） |
 
-### 常见错误码（17 个 Sentinel Errors）
+### 常见错误码（20 个 Sentinel Errors）
 
 | 错误 | 触发说明 |
 |---|---|
 | `ErrInvalidType` | `T` 包含指针/引用类型或为零尺寸类型 |
-| `ErrInvalidSize` | 尺寸 ≤ 0、容量非 2 的幂或过小、选项冲突、32 位溢出、大小不匹配（`!force`）、`CommitLen` 越界（保留原预留） |
+| `ErrInvalidSize` | 尺寸 ≤ 0、容量非 2 的幂或过小、32 位溢出、文件大小不匹配（`!force`）、负数预留、`CommitLen` 越界（保留原预留） |
+| `ErrInvalidOption` | 选项冲突或非法：非法名称（绝对路径、`..` 逃逸、NUL 等）、`nil` Finder、`CreateOnly`+`OpenOnly`、`ReadOnly`+`Force`、模式/Overwrite 组合非法、`MaxWorkers` 超限、匿名类型缺少 `WithName` |
+| `ErrBusy` | `WithForce(true)` 需要重建，但仍有其它存活句柄挂载该文件 |
+| `ErrRoleTaken` | SPSC 生产/消费角色或 MPSC 消费角色已被其它存活句柄持有 |
 | `ErrSystemCall` | 底层 OS 系统调用失败包装 |
 | `ErrClosed` | 操作已关闭的句柄 |
 | `ErrReadOnly` | 对只读映射执行写、`Reset` 或 `Flush` |
 | `ErrAlreadyExists` | `WithCreateOnly(true)` 且目标已存在 |
 | `ErrNotFound` | `WithOpenOnly(true)` / `Attach*` 且目标不存在 |
-| `ErrCorrupted` | Header 魔数、版本、字节序、`State`、偏移或 CRC32 异常 |
+| `ErrCorrupted` | Header 魔数、版本、字节序、`State`、偏移或 CRC32 异常；队列中读到非法帧头或超过 `MaxMessageSize()` 的存储长度 |
 | `ErrLayoutMismatch` | 队列模式、标志、`MaxWorkers`、容量、槽参数或 `TypeHash` 冲突 |
 | `ErrFull` / `ErrEmpty` | 非阻塞写满 / 读空 |
 | `ErrSlotPinned` | SPSC Overwrite 模式下最旧槽位被存活消费端 `Peek` 钉住 |
 | `ErrMessageTooLarge` | `ByteRing` 写入或预留长度超过 `MaxMessageSize()` |
-| `ErrBufferTooSmall` | `ByteRing.TryPop(dst)` 缓冲区不足（SPSC/MPSC/Overwrite 下不消耗消息） |
+| `ErrBufferTooSmall` | `ByteRing.TryPop(dst)` 缓冲区不足（所有模式下均不消耗消息） |
 | `ErrAlreadyReserved` / `ErrAlreadyPinned` | SPSC 句柄存在未提交预留或未释放借用 |
 | `ErrTooManyWorkers` | 并发挂载活跃句柄已占满全部 `MaxWorkers` 个活体锁槽位 |
 
@@ -274,7 +279,7 @@ func main() {
 
 | 维度 | Linux | macOS | Windows | FreeBSD |
 |---|---|---|---|---|
-| 默认路径 | `/dev/shm`（不可写降级 `os.TempDir()`） | `os.TempDir()` | `os.TempDir()` | `os.TempDir()` |
+| 默认路径（`SHM_DIR` 优先） | `/dev/shm`（不可写降级 `os.TempDir()`） | `os.TempDir()` | `os.TempDir()` | `os.TempDir()` |
 | 空间预分配 | `fallocate`（不支持 FS 自动降级） | `ftruncate` | `SetFilePointer` + `SetEndOfFile`（64 位） | `ftruncate` |
 | 字节范围活体锁 | `F_OFD_SETLK` / `F_OFD_GETLK`（`EINVAL` 降级 `F_SETLK`） | `inodeLockTable` + POSIX `F_SETLK` / `F_GETLK` | `LockFileEx` / `UnlockFileEx` | `inodeLockTable` + POSIX `F_SETLK` |
 | 显式 `Flush()` | `msync(MS_SYNC)` | `msync(MS_SYNC)` | `FlushViewOfFile` + `FlushFileBuffers` | `msync(MS_SYNC)` |
@@ -283,37 +288,38 @@ func main() {
 
 ## 性能基准
 
-测试环境：`linux/amd64`（`Intel(R) Xeon(R) CPU @ 2.30GHz`），命令 `go test -bench=. -benchmem -benchtime=200ms -run=^$ ./...`：
+测试环境：`linux/amd64`（`Intel(R) Xeon(R) CPU @ 2.00GHz, 4 vCPU`），命令 `go test -bench=. -benchmem -benchtime=200ms -run=^$ ./...`：
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| `BenchmarkObjectReset` | 9.881 | 0 | 0 |
-| `BenchmarkRingSPSCNormalSingle` | 29.83 | 0 | 0 |
-| `BenchmarkRingSPSCNormalBatch`（32 条） | 54.52 | 0 | 0 |
-| `BenchmarkRingSPSCOverwrite` | 87.63 | 0 | 0 |
-| `BenchmarkRingMPMCSingle` | 84.77 | 0 | 0 |
-| `BenchmarkRingMPMCPadded` | 82.85 | 0 | 0 |
-| `BenchmarkRingMPMCBatch`（32 条） | 1643 | 0 | 0 |
-| `BenchmarkByteRingSPSCPushPop`（64B） | 46.68 | 0 | 0 |
-| `BenchmarkByteRingSPSCConsumeBatch`（16×64B） | 558.9 | 0 | 0 |
-| `BenchmarkByteRingMPSCPushPop`（64B） | 97.43 | 0 | 0 |
-| `BenchmarkByteRingMPMCPushPop`（64B） | 105.3 | 0 | 0 |
-| `BenchmarkRingSPSCNormalZeroCopy`（`Reserve`+`Peek`） | 34.99 | 0 | 0 |
-| `BenchmarkRingMPMCZeroCopy`（`Reserve`+`Peek`） | 94.45 | 0 | 0 |
-| `BenchmarkByteRingSPSCZeroCopy`（`Reserve`+`Peek`） | 85.09 | 0 | 0 |
-| `BenchmarkByteRingMPSCZeroCopy`（`Reserve`+`Peek`） | 166.1 | 0 | 0 |
-| `BenchmarkByteRingMPMCZeroCopy`（`Reserve`+`Peek`） | 172.5 | 0 | 0 |
+| `BenchmarkObjectReset` | 33.21 | 0 | 0 |
+| `BenchmarkRingSPSCNormalSingle` | 66.84 | 0 | 0 |
+| `BenchmarkRingSPSCNormalBatch`（32 条） | 108.5 | 0 | 0 |
+| `BenchmarkRingSPSCOverwrite` | 133.8 | 0 | 0 |
+| `BenchmarkRingMPMCSingle` | 120.4 | 0 | 0 |
+| `BenchmarkRingMPMCPadded` | 119.8 | 0 | 0 |
+| `BenchmarkRingMPMCBatch`（32 条） | 1640 | 0 | 0 |
+| `BenchmarkByteRingSPSCPushPop`（64B） | 96.20 | 0 | 0 |
+| `BenchmarkByteRingSPSCConsumeBatch`（16×64B） | 1017 | 0 | 0 |
+| `BenchmarkByteRingMPSCPushPop`（64B） | 194.7 | 0 | 0 |
+| `BenchmarkByteRingMPMCPushPop`（64B） | 151.5 | 0 | 0 |
+| `BenchmarkRingSPSCNormalZeroCopy`（`Reserve`+`Peek`） | 120.5 | 0 | 0 |
+| `BenchmarkRingMPMCZeroCopy`（`Reserve`+`Peek`） | 179.5 | 0 | 0 |
+| `BenchmarkByteRingSPSCZeroCopy`（`Reserve`+`Peek`） | 206.1 | 0 | 0 |
+| `BenchmarkByteRingMPSCZeroCopy`（`Reserve`+`Peek`） | 292.5 | 0 | 0 |
+| `BenchmarkByteRingMPMCZeroCopy`（`Reserve`+`Peek`） | 250.6 | 0 | 0 |
 
 > 注：所有热路径——包括单条读写、批量读写、`TryConsumeBatch`、`Object.Reset` 以及全模式零拷贝句柄 `TryReserve`/`TryPeek`——均为 **0 B/op、0 allocs/op**。
 
 ## 跨进程与容器运维注意事项
 
 1. **`Close()` 与 `Unlink()` 分离**：`Close()` 仅解除当前进程映射并释放自身活体锁，数据保留供其他进程读写或热接管。请仅在全部参与进程退出后调用 `Unlink()` / `Remove()`，以免引发 inode 脑裂；Windows 上还需全员 `Close()` 后才允许以同名重建。
-2. **禁止热期 `WithForce(true)` 缩容**：仍有进程映射旧尺寸时强行缩容截断文件会在 Unix 上导致对端触发 `SIGBUS`。
+2. **`WithForce(true)` 仅在无存活对端时生效**：需要重建（尺寸/布局不匹配或损坏）时会先确认没有其它存活句柄，否则返回 `ErrBusy`，避免截断仍被映射的文件导致对端 `SIGBUS` 或数据被静默清空。
 3. **Docker / K8s `/dev/shm` 容量陷阱**：容器默认 `/dev/shm` 仅 64MB。Linux 默认开启 `WithPreallocate(true)`（`fallocate`），空间不足会在启动期直接返回 `ENOSPC` 而非运行时触发延迟 `SIGBUS`。
 4. **跨容器共享**：需共享 IPC 命名空间（`--ipc=container:...`）或通过 `WithFinder` 指向共同挂载的 `emptyDir(medium: Memory)` 目录。
 5. **跨 OS 用户共享**：Unix 默认权限 `0600`；跨用户/同组协作时显式传 `WithPerm(0660)`（创建时自动 `fchmod` 绕开 `umask`）。
 6. **跨语言与 32/64 位混部**：推荐使用 `ByteRing`（固定位宽头 + 字节序魔数校验）。
+7. **文件格式版本**：`Object[T]` 文件现带 64B 头（魔数、版本、`TypeHash`、尺寸），队列头升级为 v2（新增角色与 MPSC 日志字段）；旧版本创建的文件需用 `WithForce(true)` 重建。
 
 ## 开发与测试
 

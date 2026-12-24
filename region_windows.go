@@ -18,6 +18,9 @@ type regionHandle = windows.Handle
 const defaultPreallocate = false
 
 func defaultFinder(name string) string {
+	if dir := os.Getenv(envShmDir); dir != "" {
+		return filepath.Join(dir, name)
+	}
 	return filepath.Join(os.TempDir(), name)
 }
 
@@ -51,7 +54,7 @@ func winFileSize(fp windows.Handle) (int64, error) {
 	return (int64(info.FileSizeHigh) << 32) | int64(info.FileSizeLow), nil
 }
 
-func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bool, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
+func openRegionWithInit(path string, size int64, opt *regionOptions, initFn func(data []byte, created *bool, lk fileLock) error) (*Region, error) {
 	if size <= 0 || uint64(size) > uint64(math.MaxInt) {
 		return nil, fmt.Errorf("%w: size %d out of range", ErrInvalidSize, size)
 	}
@@ -61,7 +64,7 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid path %q: %w", ErrInvalidSize, path, err)
+		return nil, fmt.Errorf("%w: invalid path %q: %w", ErrInvalidOption, path, err)
 	}
 
 	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE)
@@ -116,6 +119,11 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 			return nil, fmt.Errorf("%w: file size %d, expected %d", ErrInvalidSize, curSize, size)
 		}
 		if curSize > 0 {
+			// Never truncate a file that another live handle still maps.
+			if err := ensureExclusiveAccess(lk); err != nil {
+				cleanup()
+				return nil, err
+			}
 			if err := setWinFileSize(fp, 0); err != nil {
 				cleanup()
 				return nil, err
@@ -167,6 +175,14 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 		}
 	}
 
+	// Every handle holds the global lock shared for its whole lifetime so that WithForce
+	// rebuilds and cold-restart repairs can detect live peers.
+	if err := lk.lockGlobalShared(); err != nil {
+		_ = windows.UnmapViewOfFile(addr)
+		cleanup()
+		return nil, err
+	}
+
 	if err := lk.unlockInit(); err != nil {
 		_ = windows.UnmapViewOfFile(addr)
 		cleanup()
@@ -182,11 +198,7 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 		created:     created,
 		readOnly:    opt.readOnly,
 		syncOnClose: opt.syncOnClose,
-	}
-	if keepLock {
-		r.lock = lk
-	} else {
-		_ = lk.close()
+		lock:        lk,
 	}
 	return r, nil
 }
@@ -194,7 +206,7 @@ func openRegionWithInit(path string, size int64, opt *regionOptions, keepLock bo
 func readFilePrefix(path string, buf []byte) (int, int64, error) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return 0, 0, fmt.Errorf("%w: invalid path %q: %w", ErrInvalidSize, path, err)
+		return 0, 0, fmt.Errorf("%w: invalid path %q: %w", ErrInvalidOption, path, err)
 	}
 	fp, err := windows.CreateFile(
 		ptr,
@@ -257,7 +269,6 @@ func platformClose(r *Region) error {
 			errs = append(errs, fmt.Errorf("%w: UnmapViewOfFile: %w", ErrSystemCall, err))
 		}
 		r.addr = 0
-		r.data = nil
 	}
 	if r.lock != nil {
 		if err := r.lock.close(); err != nil {

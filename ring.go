@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -15,38 +14,14 @@ const (
 
 // Ring is a cross-process, lock-free, fixed-capacity generic ring queue backed by shared memory.
 // T must be a non-zero-sized POD type containing no pointers or reference types.
+//
+// In ModeSPSC (with autoRecover, the default) the producer and consumer roles are exclusive across
+// all attached handles: the first handle that pushes (pops) owns the producer (consumer) role until
+// it is closed or its process dies; other handles get ErrRoleTaken. A single handle may hold both.
 type Ring[T any] struct {
-	region   *Region
-	hdr      *ringHeader
-	worker   *workerHandle
-	dataBase unsafe.Pointer
-	dataLen  uint64
-
-	mode        RingMode
-	overwrite   bool
-	paddedSlots bool
-	autoRecover bool
-	recoveryCfg RecoveryConfig
-	backoffCfg  BackoffConfig
-
-	cap        uint64
-	mask       uint64
+	ringCore
 	elemSize   uint64
-	elemAlign  uint64
 	slotValOff uint64
-	slotStride uint64
-
-	// SPSC local cursor caches (only touched by the owning producer/consumer).
-	cachedHead uint64
-	cachedTail uint64
-	reserved   bool
-	pinned     bool
-
-	// Cold-path stall trackers (separate for producer and consumer).
-	prodRecovery recoveryTracker
-	consRecovery recoveryTracker
-
-	closed atomic.Bool
 }
 
 // WriteSlot represents a zero-copy reserved producer slot in Ring[T].
@@ -74,26 +49,38 @@ func (s *WriteSlot[T]) Value() *T {
 }
 
 // Commit publishes the reserved element so consumers can observe it (idempotent).
-func (s *WriteSlot[T]) Commit() {
+// It returns ErrClosed if the ring was closed before the commit (the reservation is abandoned
+// and later reclaimed by crash recovery).
+func (s *WriteSlot[T]) Commit() error {
 	if s == nil || s.ring == nil {
-		return
+		return nil
 	}
 	r := s.ring
 	pos := s.pos
 	s.ring = nil
 	s.ptr = nil
-	if r.closed.Load() {
-		return
+	if !r.enter(&r.prod) {
+		return ErrClosed
 	}
 	if r.mode == ModeSPSC && !r.overwrite {
-		r.reserved = false
+		r.prod.busy = false
 		r.hdr.Tail.Store(pos + 1)
+	} else {
+		r.commitSlow(pos)
+	}
+	r.exit(&r.prod)
+	return nil
+}
+
+//go:noinline
+func (r *Ring[T]) commitSlow(pos uint64) {
+	base := r.slotBase(pos & r.mask)
+	if r.mode == ModeMPMC {
+		r.commitMPMC(pos, base)
 		return
 	}
-	if r.mode == ModeSPSC {
-		r.reserved = false
-	}
-	commitRingSlotSlow(r.hdr, r.dataBase, r.slotStride, r.mask, r.mode, r.autoRecover, pos)
+	r.prod.busy = false
+	r.commitOW(pos, base)
 }
 
 // Cancel aborts the reservation without publishing data (idempotent).
@@ -105,17 +92,19 @@ func (s *WriteSlot[T]) Cancel() {
 	pos := s.pos
 	s.ring = nil
 	s.ptr = nil
-	if r.closed.Load() {
+	if !r.enter(&r.prod) {
 		return
 	}
-	if r.mode == ModeSPSC && !r.overwrite {
-		r.reserved = false
-		return
+	switch {
+	case r.mode == ModeSPSC && !r.overwrite:
+		r.prod.busy = false
+	case r.mode == ModeMPMC:
+		r.cancelMPMC(pos, r.slotBase(pos&r.mask))
+	default:
+		r.prod.busy = false
+		r.cancelOW(pos, r.slotBase(pos&r.mask))
 	}
-	if r.mode == ModeSPSC {
-		r.reserved = false
-	}
-	cancelRingSlotSlow(r.dataBase, r.slotStride, r.mask, r.mode, r.autoRecover, pos)
+	r.exit(&r.prod)
 }
 
 // ReadSlot represents a zero-copy pinned consumer slot in Ring[T].
@@ -151,18 +140,27 @@ func (s *ReadSlot[T]) Release() {
 	pos := s.pos
 	s.ring = nil
 	s.ptr = nil
-	if r.closed.Load() {
+	if !r.enter(&r.cons) {
 		return
 	}
 	if r.mode == ModeSPSC && !r.overwrite {
-		r.pinned = false
+		r.cons.busy = false
 		r.hdr.Head.Store(pos + 1)
+	} else {
+		r.releaseSlow(pos)
+	}
+	r.exit(&r.cons)
+}
+
+//go:noinline
+func (r *Ring[T]) releaseSlow(pos uint64) {
+	base := r.slotBase(pos & r.mask)
+	if r.mode == ModeMPMC {
+		r.releaseMPMC(pos, base)
 		return
 	}
-	if r.mode == ModeSPSC {
-		r.pinned = false
-	}
-	releaseRingSlotSlow(r.hdr, r.dataBase, r.slotStride, r.mask, r.cap, r.mode, r.autoRecover, pos)
+	r.cons.busy = false
+	r.releaseOW(pos, base)
 }
 
 func computeTypedRingSpec[T any](capacity uint64, opt *ringOptions) (ringSpec, uint64, error) {
@@ -170,13 +168,13 @@ func computeTypedRingSpec[T any](capacity uint64, opt *ringOptions) (ringSpec, u
 		return ringSpec{}, 0, fmt.Errorf("%w: capacity %d must be a power of 2 >= %d", ErrInvalidSize, capacity, ringMinCapacity)
 	}
 	if opt.mode == ModeMPSC {
-		return ringSpec{}, 0, fmt.Errorf("%w: Ring[T] supports ModeSPSC and ModeMPMC (use ByteRing for ModeMPSC)", ErrInvalidSize)
+		return ringSpec{}, 0, fmt.Errorf("%w: Ring[T] supports ModeSPSC and ModeMPMC (use ByteRing for ModeMPSC)", ErrInvalidOption)
 	}
 	if opt.mode != ModeSPSC && opt.mode != ModeMPMC {
-		return ringSpec{}, 0, fmt.Errorf("%w: invalid ring mode %s", ErrInvalidSize, opt.mode)
+		return ringSpec{}, 0, fmt.Errorf("%w: invalid ring mode %s", ErrInvalidOption, opt.mode)
 	}
 	if opt.overwrite && opt.mode != ModeSPSC {
-		return ringSpec{}, 0, fmt.Errorf("%w: WithOverwrite is only supported in ModeSPSC", ErrInvalidSize)
+		return ringSpec{}, 0, fmt.Errorf("%w: WithOverwrite is only supported in ModeSPSC", ErrInvalidOption)
 	}
 
 	t := reflect.TypeFor[T]()
@@ -323,123 +321,54 @@ func openRingWithOptions[T any](capacity uint64, opt *ringOptions) (*Ring[T], er
 	if err != nil {
 		return nil, err
 	}
-	path := opt.finder(opt.name)
-
 	r := &Ring[T]{
-		mode:         opt.mode,
-		overwrite:    opt.overwrite,
-		paddedSlots:  opt.paddedSlots,
-		autoRecover:  opt.autoRecover,
-		recoveryCfg:  opt.recoveryCfg,
-		backoffCfg:   opt.backoffCfg,
-		cap:          capacity,
-		mask:         capacity - 1,
-		elemSize:     spec.elemSize,
-		elemAlign:    spec.elemAlign,
-		slotValOff:   slotValOff,
-		slotStride:   spec.slotStride,
-		dataLen:      capacity * spec.slotStride,
-		prodRecovery: newRecoveryTracker(opt.autoRecover, opt.recoveryCfg),
-		consRecovery: newRecoveryTracker(opt.autoRecover, opt.recoveryCfg),
+		elemSize:   spec.elemSize,
+		slotValOff: slotValOff,
 	}
-
-	reg, err := openRegionWithInit(path, int64(spec.totalSize), &opt.regionOptions, opt.autoRecover, func(data []byte, created *bool, lk fileLock) error {
-		needInit := *created
-		if !needInit {
-			hdr, vErr := validateHeaderIntegrity(data, int64(spec.totalSize), spec.magic)
-			if vErr == nil {
-				vErr = validateHeaderMatch(hdr, spec)
-			}
-			if vErr != nil {
-				if !opt.force {
-					return vErr
-				}
-				needInit = true
-				*created = true
-			}
-		}
-
-		hdr := headerAt(data)
-		r.hdr = hdr
-		r.dataBase = unsafe.Add(unsafe.Pointer(&data[0]), int(spec.dataOffset))
-
-		if needInit {
-			clear(data)
-			writeHeaderMeta(data, spec)
-			r.initSlots()
-			hdr.State.Store(ringStateReady)
-		}
-
-		var coldRepair func() uint64
-		if !needInit && opt.autoRecover {
-			coldRepair = r.coldRepair
-		}
-		wh, err := registerWorker(hdr, data, lk, spec.maxWorkers, opt.autoRecover, coldRepair)
-		if err != nil {
-			return err
-		}
-		r.worker = wh
-		return nil
-	})
-	if err != nil {
+	fixed := opt.mode == ModeMPMC || opt.overwrite
+	r.initCore(opt, capacity, spec.slotStride, int(spec.elemSize), fixed)
+	if err := r.open(opt.finder(opt.name), spec, opt, r.coldRepair); err != nil {
 		return nil, err
 	}
-	r.region = reg
 	return r, nil
 }
 
-func (r *Ring[T]) initSlots() {
-	if r.mode == ModeSPSC && !r.overwrite {
-		return
-	}
-	for i := uint64(0); i < r.cap; i++ {
-		base := unsafe.Add(r.dataBase, int(i*r.slotStride))
-		if r.mode == ModeMPMC {
-			atomic.StoreUint64(slotSeqPtr(base), 2*i)
-		} else {
-			atomic.StoreUint64(slotSeqPtr(base), i*4+slotStateFree)
-		}
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-}
-
-func (r *Ring[T]) coldRepair() uint64 {
-	if r.mode == ModeMPMC {
-		return r.coldRepairMPMC()
-	}
-	if r.overwrite {
-		return r.coldRepairSPSCOverwrite()
+func (r *Ring[T]) coldRepair(_ []workerEntry) uint64 {
+	if r.fixedSlot {
+		return r.coldRepairFixed()
 	}
 	return 0
 }
 
 // TryPush attempts to enqueue v without blocking.
 func (r *Ring[T]) TryPush(v T) error {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter(&r.prod) {
 		return ErrClosed
 	}
-	if r.mode == ModeMPMC {
-		return r.tryPushMPMC(v)
+	var err error
+	if r.mode == ModeSPSC && !r.overwrite {
+		err = r.tryPushSPSCNormal(v)
+	} else {
+		err = r.tryPushSlow(v)
 	}
-	if r.overwrite {
-		return r.tryPushSPSCOverwrite(v)
-	}
-	return r.tryPushSPSCNormal(v)
+	r.exit(&r.prod)
+	return err
 }
 
 // TryPop attempts to dequeue an element without blocking.
 func (r *Ring[T]) TryPop() (T, error) {
-	var zero T
-	if r == nil || r.closed.Load() {
-		return zero, ErrClosed
+	var v T
+	if r == nil || !r.enter(&r.cons) {
+		return v, ErrClosed
 	}
-	if r.mode == ModeMPMC {
-		return r.tryPopMPMC()
+	var err error
+	if r.mode == ModeSPSC && !r.overwrite {
+		err = r.tryPopSPSCNormal(&v)
+	} else {
+		err = r.tryPopSlow(&v)
 	}
-	if r.overwrite {
-		return r.tryPopSPSCOverwrite()
-	}
-	return r.tryPopSPSCNormal()
+	r.exit(&r.cons)
+	return v, err
 }
 
 // Push enqueues v, backing off adaptively until space is available or ctx is cancelled.
@@ -452,7 +381,6 @@ func (r *Ring[T]) Push(ctx context.Context, v T) error {
 	for {
 		err := r.TryPush(v)
 		if err == nil {
-			bo.reset()
 			return nil
 		}
 		if !errors.Is(err, ErrFull) && !errors.Is(err, ErrSlotPinned) {
@@ -466,8 +394,8 @@ func (r *Ring[T]) Push(ctx context.Context, v T) error {
 
 // Pop dequeues an element, backing off adaptively until an item arrives or ctx is cancelled.
 func (r *Ring[T]) Pop(ctx context.Context) (T, error) {
+	var zero T
 	if r == nil || r.closed.Load() {
-		var zero T
 		return zero, ErrClosed
 	}
 	bo := newBackoff(r.backoffCfg)
@@ -475,15 +403,12 @@ func (r *Ring[T]) Pop(ctx context.Context) (T, error) {
 	for {
 		v, err := r.TryPop()
 		if err == nil {
-			bo.reset()
 			return v, nil
 		}
 		if !errors.Is(err, ErrEmpty) {
-			var zero T
 			return zero, err
 		}
 		if err := bo.wait(ctx); err != nil {
-			var zero T
 			return zero, err
 		}
 	}
@@ -491,55 +416,56 @@ func (r *Ring[T]) Pop(ctx context.Context) (T, error) {
 
 // TryPushBatch enqueues as many elements from items as currently fit, returning the count written.
 func (r *Ring[T]) TryPushBatch(items []T) (int, error) {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter(&r.prod) {
 		return 0, ErrClosed
 	}
+	defer r.exit(&r.prod)
 	if len(items) == 0 {
 		return 0, nil
 	}
-	if r.mode == ModeMPMC {
+	switch {
+	case r.mode == ModeMPMC:
 		return r.tryPushBatchMPMC(items)
+	case r.overwrite:
+		return r.tryPushBatchOW(items)
+	default:
+		return r.tryPushBatchSPSCNormal(items)
 	}
-	if r.overwrite {
-		return r.tryPushBatchSPSCOverwrite(items)
-	}
-	return r.tryPushBatchSPSCNormal(items)
 }
 
 // TryPopBatch dequeues up to len(dst) elements into dst, returning the count read.
 func (r *Ring[T]) TryPopBatch(dst []T) (int, error) {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter(&r.cons) {
 		return 0, ErrClosed
 	}
+	defer r.exit(&r.cons)
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	if r.mode == ModeMPMC {
+	switch {
+	case r.mode == ModeMPMC:
 		return r.tryPopBatchMPMC(dst)
+	case r.overwrite:
+		return r.tryPopBatchOW(dst)
+	default:
+		return r.tryPopBatchSPSCNormal(dst)
 	}
-	if r.overwrite {
-		return r.tryPopBatchSPSCOverwrite(dst)
-	}
-	return r.tryPopBatchSPSCNormal(dst)
 }
 
 // TryReserve reserves a slot for zero-copy writing without blocking.
 func (r *Ring[T]) TryReserve() (WriteSlot[T], error) {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter(&r.prod) {
 		return WriteSlot[T]{}, ErrClosed
 	}
+	var ws WriteSlot[T]
+	var err error
 	if r.mode == ModeSPSC && !r.overwrite {
-		return r.tryReserveSPSCNormal()
+		ws, err = r.tryReserveSPSCNormal()
+	} else {
+		ws, err = r.tryReserveSlow()
 	}
-	return r.tryReserveSlow()
-}
-
-//go:noinline
-func (r *Ring[T]) tryReserveSlow() (WriteSlot[T], error) {
-	if r.mode == ModeMPMC {
-		return r.tryReserveMPMC()
-	}
-	return r.tryReserveSPSCOverwrite()
+	r.exit(&r.prod)
+	return ws, err
 }
 
 // Reserve reserves a slot for zero-copy writing, blocking until space is available or ctx is cancelled.
@@ -552,7 +478,6 @@ func (r *Ring[T]) Reserve(ctx context.Context) (WriteSlot[T], error) {
 	for {
 		s, err := r.TryReserve()
 		if err == nil {
-			bo.reset()
 			return s, nil
 		}
 		if !errors.Is(err, ErrFull) && !errors.Is(err, ErrSlotPinned) {
@@ -566,21 +491,18 @@ func (r *Ring[T]) Reserve(ctx context.Context) (WriteSlot[T], error) {
 
 // TryPeek pins the next readable slot for zero-copy reading without blocking.
 func (r *Ring[T]) TryPeek() (ReadSlot[T], error) {
-	if r == nil || r.closed.Load() {
+	if r == nil || !r.enter(&r.cons) {
 		return ReadSlot[T]{}, ErrClosed
 	}
+	var rs ReadSlot[T]
+	var err error
 	if r.mode == ModeSPSC && !r.overwrite {
-		return r.tryPeekSPSCNormal()
+		rs, err = r.tryPeekSPSCNormal()
+	} else {
+		rs, err = r.tryPeekSlow()
 	}
-	return r.tryPeekSlow()
-}
-
-//go:noinline
-func (r *Ring[T]) tryPeekSlow() (ReadSlot[T], error) {
-	if r.mode == ModeMPMC {
-		return r.tryPeekMPMC()
-	}
-	return r.tryPeekSPSCOverwrite()
+	r.exit(&r.cons)
+	return rs, err
 }
 
 // Peek pins the next readable slot for zero-copy reading, blocking until available or ctx is cancelled.
@@ -593,7 +515,6 @@ func (r *Ring[T]) Peek(ctx context.Context) (ReadSlot[T], error) {
 	for {
 		s, err := r.TryPeek()
 		if err == nil {
-			bo.reset()
 			return s, nil
 		}
 		if !errors.Is(err, ErrEmpty) {
@@ -605,135 +526,60 @@ func (r *Ring[T]) Peek(ctx context.Context) (ReadSlot[T], error) {
 	}
 }
 
-//go:noinline
-func commitRingSlotSlow(hdr *ringHeader, dataBase unsafe.Pointer, slotStride, mask uint64, mode RingMode, autoRecover bool, pos uint64) {
-	base := unsafe.Add(dataBase, int((pos&mask)*slotStride))
-	if autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-	if mode == ModeMPMC {
-		atomic.StoreUint64(slotSeqPtr(base), 2*pos+1)
-		return
-	}
-	atomic.StoreUint64(slotSeqPtr(base), pos*4+slotStateReady)
-	hdr.Tail.Store(pos + 1)
-}
-
-//go:noinline
-func cancelRingSlotSlow(dataBase unsafe.Pointer, slotStride, mask uint64, mode RingMode, autoRecover bool, pos uint64) {
-	base := unsafe.Add(dataBase, int((pos&mask)*slotStride))
-	if autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-	if mode == ModeMPMC {
-		atomic.StoreUint64(slotSeqPtr(base), 2*pos+2)
-		return
-	}
-	atomic.StoreUint64(slotSeqPtr(base), pos*4+slotStateFree)
-}
-
-//go:noinline
-func releaseRingSlotSlow(hdr *ringHeader, dataBase unsafe.Pointer, slotStride, mask, capVal uint64, mode RingMode, autoRecover bool, pos uint64) {
-	base := unsafe.Add(dataBase, int((pos&mask)*slotStride))
-	if mode == ModeMPMC {
-		if autoRecover {
-			atomic.StoreUint64(slotOwnerPtr(base), 0)
-		}
-		atomic.StoreUint64(slotSeqPtr(base), 2*(pos+capVal))
-		return
-	}
-	hdr.Head.CompareAndSwap(pos, pos+1)
-	if autoRecover {
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-	atomic.StoreUint64(slotSeqPtr(base), (pos+capVal)*4+slotStateFree)
-}
-
-// Recover explicitly scans for slots stranded by dead workers and repairs them lock-free.
+// Recover explicitly scans for slots and roles stranded by dead workers and repairs them.
+// It returns the number of repaired slots.
 func (r *Ring[T]) Recover() (int, error) {
-	if r == nil || r.closed.Load() {
+	if r == nil {
 		return 0, ErrClosed
 	}
-	if !r.autoRecover || r.worker == nil {
-		return 0, nil
-	}
-	var n uint64
-	if r.mode == ModeMPMC {
-		n = r.recoverOnlineMPMC()
-	} else if r.overwrite {
-		n = r.recoverOnlineSPSCOverwrite()
-	}
-	r.worker.clearDeadWorkerTokens()
-	return int(n), nil
+	return r.recoverNow(nil)
 }
 
-// Stats returns a point-in-time snapshot of queue metrics.
+// Stats returns a point-in-time snapshot of queue metrics (no system calls).
+// It is safe to call on a nil or closed Ring (only static fields are filled in then).
 func (r *Ring[T]) Stats() RingStats {
-	if r == nil || r.closed.Load() {
-		return RingStats{Mode: r.mode, Overwrite: r.overwrite}
+	if r == nil {
+		return RingStats{}
 	}
-	h := r.hdr.Head.Load()
-	t := r.hdr.Tail.Load()
-	var length uint64
-	if t > h {
-		length = t - h
-		if length > r.cap {
-			length = r.cap
-		}
-	}
-	return RingStats{
-		Len:            length,
-		Cap:            r.cap,
-		Head:           h,
-		Tail:           t,
-		Dropped:        r.hdr.Dropped.Load(),
-		Recovered:      r.hdr.Recovered.Load(),
-		ActiveWorkers:  r.worker.activeWorkers(),
-		Mode:           r.mode,
-		Overwrite:      r.overwrite,
-		MaxMessageSize: int(r.elemSize),
-	}
+	return r.stats()
 }
 
-// Reset clears queue cursors, counters, and data slots while preserving the shared header and WorkerTable.
-// Must only be called when no concurrent producers or consumers are active.
+// ActiveWorkers returns the number of live handles attached to the ring (probes kernel locks).
+// It returns 0 when crash recovery is disabled.
+func (r *Ring[T]) ActiveWorkers() (int, error) {
+	if r == nil {
+		return 0, ErrClosed
+	}
+	return r.activeWorkers()
+}
+
+// Reset discards all queued elements and clears the Dropped/Recovered counters and data slots,
+// preserving the shared header and WorkerTable. Cursors stay monotonic (Head is moved to Tail),
+// so other attached handles remain valid. It must not race with in-flight producers/consumers,
+// and fails with ErrAlreadyReserved/ErrAlreadyPinned while this handle holds a slot.
 func (r *Ring[T]) Reset() error {
-	if r == nil || r.closed.Load() {
+	if r == nil {
 		return ErrClosed
 	}
-	r.hdr.Head.Store(0)
-	r.hdr.Tail.Store(0)
-	r.hdr.Dropped.Store(0)
-	r.hdr.Recovered.Store(0)
-	r.cachedHead = 0
-	r.cachedTail = 0
-	r.reserved = false
-	r.pinned = false
-	r.prodRecovery.reset()
-	r.consRecovery.reset()
-	clear(unsafe.Slice((*byte)(r.dataBase), int(r.dataLen)))
-	r.initSlots()
-	return nil
+	return r.resetDrain()
 }
 
 // Flush synchronously persists dirty pages to the backing file.
 func (r *Ring[T]) Flush() error {
-	if r == nil || r.closed.Load() {
+	if r == nil {
 		return ErrClosed
 	}
-	return r.region.Flush()
+	return r.flush()
 }
 
-// Close unregisters this worker's kernel liveness lock and unmaps the shared memory (idempotent).
+// Close releases this handle's roles, unregisters its kernel liveness lock and unmaps the shared
+// memory (idempotent). If operations are still in flight on other goroutines, unmapping is deferred
+// until the last one returns; those and all later operations fail with ErrClosed.
 func (r *Ring[T]) Close() error {
 	if r == nil {
 		return nil
 	}
-	if !r.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	r.worker.unregister()
-	return r.region.Close()
+	return r.close()
 }
 
 // Unlink removes the backing shared memory file.
@@ -758,4 +604,8 @@ func (r *Ring[T]) Created() bool {
 		return false
 	}
 	return r.region.Created()
+}
+
+func (r *Ring[T]) valPtr(base unsafe.Pointer) *T {
+	return (*T)(unsafe.Add(base, int(r.slotValOff)))
 }

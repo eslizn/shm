@@ -13,6 +13,9 @@ import (
 const defaultPreallocate = true
 
 func defaultFinder(name string) string {
+	if dir := os.Getenv(envShmDir); dir != "" {
+		return filepath.Join(dir, name)
+	}
 	const devShm = "/dev/shm"
 	if info, err := os.Stat(devShm); err == nil && info.IsDir() {
 		if unix.Access(devShm, unix.W_OK|unix.X_OK) == nil {

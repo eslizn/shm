@@ -51,7 +51,8 @@ const (
 type RecoveryConfig struct {
 	// CheckThreshold is the number of consecutive stalls at the same position before probing worker liveness.
 	CheckThreshold int
-	// StallTimeout is the minimum stall duration (together with a confirmed dead worker) for the 2ns window fallback.
+	// Deprecated: StallTimeout is ignored. Recovery is driven solely by kernel liveness locks and
+	// per-slot owner tokens, so no time-based fallback is needed.
 	StallTimeout time.Duration
 	// MaxWorkers is the maximum number of concurrently attached handles sharing kernel liveness locks.
 	MaxWorkers int
@@ -77,7 +78,7 @@ func normalizeRecoveryConfig(cfg RecoveryConfig) (RecoveryConfig, error) {
 		cfg.MaxWorkers = def.MaxWorkers
 	}
 	if cfg.MaxWorkers > maxAllowedWorkers {
-		return RecoveryConfig{}, fmt.Errorf("%w: MaxWorkers %d exceeds limit %d", ErrInvalidSize, cfg.MaxWorkers, maxAllowedWorkers)
+		return RecoveryConfig{}, fmt.Errorf("%w: MaxWorkers %d exceeds limit %d", ErrInvalidOption, cfg.MaxWorkers, maxAllowedWorkers)
 	}
 	return cfg, nil
 }
@@ -169,7 +170,7 @@ func defaultRingOptions() ringOptions {
 
 func (o *regionOptions) validate(fallbackName string) error {
 	if o.finderSet && o.finder == nil {
-		return fmt.Errorf("%w: finder cannot be nil", ErrInvalidSize)
+		return fmt.Errorf("%w: finder cannot be nil", ErrInvalidOption)
 	}
 	if o.finder == nil {
 		o.finder = defaultFinder
@@ -181,27 +182,33 @@ func (o *regionOptions) validate(fallbackName string) error {
 		return err
 	}
 	if o.createOnly && o.openOnly {
-		return fmt.Errorf("%w: WithCreateOnly and WithOpenOnly conflict", ErrInvalidSize)
+		return fmt.Errorf("%w: WithCreateOnly and WithOpenOnly conflict", ErrInvalidOption)
 	}
 	if o.readOnly && (o.force || o.createOnly) {
-		return fmt.Errorf("%w: WithReadOnly conflicts with WithForce/WithCreateOnly", ErrInvalidSize)
+		return fmt.Errorf("%w: WithReadOnly conflicts with WithForce/WithCreateOnly", ErrInvalidOption)
 	}
 	return nil
 }
 
+// validateName rejects names that could escape the finder's base directory
+// (absolute paths, ".." components, volume names), empty names, NUL bytes,
+// and names ending in a path separator.
 func validateName(name string) error {
 	if name == "" || name == "." || name == ".." {
-		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidSize, name)
+		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidOption, name)
 	}
 	if strings.ContainsRune(name, '\x00') {
-		return fmt.Errorf("%w: shared memory name contains NUL byte", ErrInvalidSize)
+		return fmt.Errorf("%w: shared memory name contains NUL byte", ErrInvalidOption)
 	}
 	if strings.HasSuffix(name, string(os.PathSeparator)) || strings.HasSuffix(name, "/") {
-		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidSize, name)
+		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidOption, name)
+	}
+	if !filepath.IsLocal(name) || !filepath.IsLocal(filepath.FromSlash(name)) {
+		return fmt.Errorf("%w: shared memory name %q must be a local relative path", ErrInvalidOption, name)
 	}
 	clean := filepath.Base(filepath.Clean(name))
 	if clean == "." || clean == ".." || clean == string(os.PathSeparator) {
-		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidSize, name)
+		return fmt.Errorf("%w: invalid shared memory name %q", ErrInvalidOption, name)
 	}
 	return nil
 }

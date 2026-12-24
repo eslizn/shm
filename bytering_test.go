@@ -105,7 +105,18 @@ func TestByteRingAllModesCommon(t *testing.T) {
 			att, err := AttachByteRing(WithName("br"), WithFinder(finder))
 			require.NoError(t, err)
 			require.Equal(t, br.MaxMessageSize(), att.MaxMessageSize())
-			require.NoError(t, att.TryPush([]byte("via-attach")))
+			if tc.name == "SPSC" || tc.name == "SPSCOverwrite" {
+				// br already holds the exclusive SPSC producer role.
+				require.ErrorIs(t, att.TryPush([]byte("via-attach")), ErrRoleTaken)
+				require.NoError(t, br.TryPush([]byte("via-attach")))
+			} else {
+				require.NoError(t, att.TryPush([]byte("via-attach")))
+			}
+			// br holds the consumer role (SPSC/MPSC): the attached handle cannot consume.
+			if tc.name != "MPMC" {
+				_, err = att.TryPop(make([]byte, 64))
+				require.ErrorIs(t, err, ErrRoleTaken)
+			}
 			gotAtt, err := br.TryPopAlloc()
 			require.NoError(t, err)
 			require.Equal(t, "via-attach", string(gotAtt))

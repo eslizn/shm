@@ -163,7 +163,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/eslizn/shm"
 )
@@ -175,7 +174,6 @@ func main() {
 		shm.WithAutoRecover(true), // enabled by default
 		shm.WithRecoveryConfig(shm.RecoveryConfig{
 			CheckThreshold: 64,
-			StallTimeout:   5 * time.Second,
 			MaxWorkers:     128,
 		}),
 	)
@@ -211,7 +209,7 @@ func main() {
 | `ByteRing` + `ModeMPSC` | Aeron-style 16B-aligned variable frames | Lock-Free, MPSC | No | `cap/2 - 16` (capped at `256MB-16`) | **Bytes** |
 | `ByteRing` + `ModeMPMC` | Fixed-slot 2x Vyukov | Lock-Free, MPMC | No | `WithMaxMessageSize` (default 4096) | **Slots** |
 
-> `ModeSPSC` omits cross-process write locks to preserve minimal latency. Ensure at most one producer and one consumer access it concurrently; use `ModeMPSC` or `ModeMPMC` for multiple writers or readers.
+> **Role exclusivity**: with `WithAutoRecover` (default), the producer/consumer roles of `ModeSPSC` and the consumer role of `ModeMPSC` are exclusive across all attached handles. A handle claims a role on its first operation in that direction; other live handles then get `ErrRoleTaken` for the same direction. The role is released on `Close()` or taken over after the holder crashes. Within one handle the single-producer/single-consumer contract is still the caller's job (do not write or read concurrently from multiple goroutines on the same handle). With `WithAutoRecover(false)` roles cannot be arbitrated and are entirely the caller's responsibility.
 
 ## API Reference
 
@@ -224,18 +222,22 @@ func main() {
 
 ### Lock-Free Ring Queues
 
-- **`Ring[T]`**: `NewRing[T](capacity, opts...)`, `AttachRing[T](opts...)`, `TryPush`, `TryPop`, `Push(ctx, v)`, `Pop(ctx)`, `TryPushBatch`, `TryPopBatch`, `TryReserve`, `Reserve(ctx)`, `TryPeek`, `Peek(ctx)`, `Recover()`, `Stats()`, `Reset()`, `Flush()`, `Close()`, `Unlink()`
-  - Zero-copy value handles: `WriteSlot[T]` (`Valid()`, `Value()`, `Commit()`, `Cancel()`), `ReadSlot[T]` (`Valid()`, `Value()`, `Release()`) — 24B zero-alloc value handles; do not copy after creation (pass pointer across helpers)
-- **`ByteRing`**: `NewByteRing(bufferBytes, opts...)`, `AttachByteRing(opts...)`, `MaxMessageSize()`, `TryPush`, `Push(ctx, msg)`, `TryPushBatch`, `TryPop(dst)`, `Pop(ctx, dst)`, `TryPopAlloc()`, `PopAlloc(ctx)`, `TryPopBatch(maxCount)`, `TryConsumeBatch(maxCount, fn)`, `TryReserve(size)`, `Reserve(ctx, size)`, `TryPeek()`, `Peek(ctx)`, `Recover()`, `Stats()`, `Reset()`, `Flush()`, `Close()`, `Unlink()`
+- **`Ring[T]`**: `NewRing[T](capacity, opts...)`, `AttachRing[T](opts...)`, `TryPush`, `TryPop`, `Push(ctx, v)`, `Pop(ctx)`, `TryPushBatch`, `TryPopBatch`, `TryReserve`, `Reserve(ctx)`, `TryPeek`, `Peek(ctx)`, `Recover()`, `Stats()`, `ActiveWorkers()`, `Reset()`, `Flush()`, `Close()`, `Unlink()`
+  - Zero-copy value handles: `WriteSlot[T]` (`Valid()`, `Value()`, `Commit() error`, `Cancel()`), `ReadSlot[T]` (`Valid()`, `Value()`, `Release()`) — 24B zero-alloc value handles; do not copy after creation (pass pointer across helpers)
+- **`ByteRing`**: `NewByteRing(bufferBytes, opts...)`, `AttachByteRing(opts...)`, `MaxMessageSize()`, `TryPush`, `Push(ctx, msg)`, `TryPushBatch`, `TryPop(dst)`, `Pop(ctx, dst)`, `TryPopAlloc()`, `PopAlloc(ctx)`, `TryPopBatch(maxCount)`, `TryConsumeBatch(maxCount, fn)`, `TryReserve(size)`, `Reserve(ctx, size)`, `TryPeek()`, `Peek(ctx)`, `Recover()`, `Stats()`, `ActiveWorkers()`, `Reset()`, `Flush()`, `Close()`, `Unlink()`
   - Zero-copy value handles: `WriteReservation` (`Valid()`, `Bytes()`, `Commit()`, `CommitLen(n)`, `Cancel()`), `ReadView` (`Valid()`, `Bytes()`, `Release()`) — 40B zero-alloc value handles (3-index slices with `cap == len`); do not copy after creation (pass pointer across helpers)
+- **Lifecycle semantics**:
+  - `Stats()` performs no syscalls and is safe on `nil` / closed handles (returns static fields only); the live handle count is now exposed via `ActiveWorkers()` (probes kernel locks).
+  - `Reset()` discards all unconsumed data and zeroes counters and the data area but **keeps cursors monotonic** (Head advances to Tail), so peers' cached cursors stay valid. It must not race with in-flight reads/writes; it returns `ErrAlreadyReserved` / `ErrAlreadyPinned` if this handle holds an uncommitted reservation or unreleased view.
+  - `Close()` may run concurrently with in-flight operations on other goroutines: unmapping is deferred until the last in-flight operation returns, and later operations return `ErrClosed`.
 
 ### Options
 
 | Option | Scope | Default | Description |
 |---|---|---|---|
 | `WithName(name)` | Common | `typ.Name()` for named `T` | Logical shared memory name (required for anonymous types, `Region`, `ByteRing`) |
-| `WithFinder(fn)` | Common | Platform default | Custom path resolver (`nil` fails validation) |
-| `WithForce(bool)` | Common | `false` | Rebuild & zero on size/header/layout mismatch or corruption (preserves matching data) |
+| `WithFinder(fn)` | Common | Platform default (directory overridable via `SHM_DIR`) | Custom path resolver (`nil` returns `ErrInvalidOption`); names must be local relative paths without `..` |
+| `WithForce(bool)` | Common | `false` | Rebuild & zero on size/header/layout mismatch or corruption (preserves matching data); refuses with `ErrBusy` while other live handles are attached |
 | `WithPerm(mode)` | Common | `0600` | Unix file mode; explicit value applies `fchmod` on creation to bypass `umask` |
 | `WithSyncOnClose(bool)` | Common | `false` | Whether `Close()` calls `Flush()` |
 | `WithPreallocate(bool)` | Common | Linux `true` | Preallocate backing pages via `fallocate` on Linux (graceful fallback if unsupported) |
@@ -247,27 +249,30 @@ func main() {
 | `WithMaxMessageSize(n)` | Ring only | `4096` fixed / auto var | Maximum payload size in bytes for `ByteRing` |
 | `WithSlotCount(n)` | Ring only | Auto-derived | Explicit power-of-2 slot count (≥ 2) for fixed-slot `ByteRing` modes |
 | `WithPaddedSlots(bool)` | Ring only | `false` | Align slots to 128B cache lines to reduce false sharing |
-| `WithBackoff(cfg)` | Ring only | `32/16/50µs/1ms` | Three-stage backoff (spin → `Gosched` → exponential timer + `ctx`) |
+| `WithBackoff(cfg)` | Ring only | `32/16/50µs/1ms` | Three-stage backoff (spin → `Gosched` → exponential timer + `ctx`); `0` fields use defaults, negative `SpinCount`/`YieldCount` skip that stage |
 | `WithAutoRecover(bool)` | Ring only | `true` | Enable kernel byte-range lock crash auto-recovery |
-| `WithRecoveryConfig(cfg)` | Ring only | `64 / 5s / 128` | `CheckThreshold`, `StallTimeout`, `MaxWorkers` (`0` inherits header on `Attach*`) |
+| `WithRecoveryConfig(cfg)` | Ring only | `64 / 128` | `CheckThreshold`, `MaxWorkers` (`0` inherits header on `Attach*`); `StallTimeout` is deprecated and ignored (liveness relies solely on kernel locks, no timeout-based guessing) |
 
-### Sentinel Errors (17)
+### Sentinel Errors (20)
 
 | Error | Description |
 |---|---|
 | `ErrInvalidType` | `T` contains pointers/references or is zero-sized |
-| `ErrInvalidSize` | Size ≤ 0, non-power-of-2/tiny capacity, conflicting options, overflow, size mismatch (`!force`), or out-of-range `CommitLen` (preserves reservation) |
+| `ErrInvalidSize` | Size ≤ 0, non-power-of-2/tiny capacity, 32-bit overflow, file size mismatch (`!force`), negative reserve size, or out-of-range `CommitLen` (preserves reservation) |
+| `ErrInvalidOption` | Invalid or conflicting options: bad name (absolute path, `..` escape, NUL, ...), `nil` finder, `CreateOnly`+`OpenOnly`, `ReadOnly`+`Force`, invalid mode/overwrite combination, `MaxWorkers` out of range, anonymous type without `WithName` |
+| `ErrBusy` | `WithForce(true)` needs a rebuild but other live handles still have the file attached |
+| `ErrRoleTaken` | SPSC producer/consumer role or MPSC consumer role is held by another live handle |
 | `ErrSystemCall` | Wrapped OS syscall failure |
 | `ErrClosed` | Operation attempted on a closed (or nil) handle |
 | `ErrReadOnly` | Write, `Reset`, or `Flush` attempted on a read-only mapping |
 | `ErrAlreadyExists` | Target exists with `WithCreateOnly(true)` |
 | `ErrNotFound` | Target missing with `WithOpenOnly(true)` or `Attach*` |
-| `ErrCorrupted` | Header magic, version, endian, `State`, offset, or CRC32 check failed |
+| `ErrCorrupted` | Header magic, version, endian, `State`, offset, or CRC32 check failed; or an invalid frame header / stored length above `MaxMessageSize()` was read from the queue |
 | `ErrLayoutMismatch` | Ring mode, flags, `MaxWorkers`, capacity, slot layout, or `TypeHash` mismatch |
 | `ErrFull` / `ErrEmpty` | Non-blocking write on full / read on empty queue |
 | `ErrSlotPinned` | Oldest slot in SPSC Overwrite mode is pinned by a live consumer's `Peek` |
 | `ErrMessageTooLarge` | `ByteRing` write or reserve exceeds `MaxMessageSize()` |
-| `ErrBufferTooSmall` | `ByteRing.TryPop(dst)` buffer too small (message is preserved in SPSC/MPSC/Overwrite) |
+| `ErrBufferTooSmall` | `ByteRing.TryPop(dst)` buffer too small (message is never consumed, in all modes) |
 | `ErrAlreadyReserved` / `ErrAlreadyPinned` | SPSC handle already holds an uncommitted reservation or unreleased view |
 | `ErrTooManyWorkers` | All `MaxWorkers` kernel liveness lock slots are occupied by live handles |
 
@@ -275,7 +280,7 @@ func main() {
 
 | Dimension | Linux | macOS | Windows | FreeBSD |
 |---|---|---|---|---|
-| Default path | `/dev/shm` (fallback `os.TempDir()`) | `os.TempDir()` | `os.TempDir()` | `os.TempDir()` |
+| Default path (`SHM_DIR` first) | `/dev/shm` (fallback `os.TempDir()`) | `os.TempDir()` | `os.TempDir()` | `os.TempDir()` |
 | Preallocation | `fallocate` (graceful fallback) | `ftruncate` | `SetFilePointer` + `SetEndOfFile` (64-bit) | `ftruncate` |
 | Byte-range liveness locks | `F_OFD_SETLK` / `F_OFD_GETLK` (fallback `F_SETLK`) | `inodeLockTable` + POSIX `F_SETLK` / `F_GETLK` | `LockFileEx` / `UnlockFileEx` | `inodeLockTable` + POSIX `F_SETLK` |
 | Explicit `Flush()` | `msync(MS_SYNC)` | `msync(MS_SYNC)` | `FlushViewOfFile` + `FlushFileBuffers` | `msync(MS_SYNC)` |
@@ -284,37 +289,38 @@ func main() {
 
 ## Benchmarks
 
-Measured on `linux/amd64` (`Intel(R) Xeon(R) CPU @ 2.30GHz`) with `go test -bench=. -benchmem -benchtime=200ms -run=^$ ./...`:
+Measured on `linux/amd64` (`Intel(R) Xeon(R) CPU @ 2.00GHz, 4 vCPU`) with `go test -bench=. -benchmem -benchtime=200ms -run=^$ ./...`:
 
 | Benchmark | ns/op | B/op | allocs/op |
 |---|---:|---:|---:|
-| `BenchmarkObjectReset` | 9.881 | 0 | 0 |
-| `BenchmarkRingSPSCNormalSingle` | 29.83 | 0 | 0 |
-| `BenchmarkRingSPSCNormalBatch` (32 items) | 54.52 | 0 | 0 |
-| `BenchmarkRingSPSCOverwrite` | 87.63 | 0 | 0 |
-| `BenchmarkRingMPMCSingle` | 84.77 | 0 | 0 |
-| `BenchmarkRingMPMCPadded` | 82.85 | 0 | 0 |
-| `BenchmarkRingMPMCBatch` (32 items) | 1643 | 0 | 0 |
-| `BenchmarkByteRingSPSCPushPop` (64B) | 46.68 | 0 | 0 |
-| `BenchmarkByteRingSPSCConsumeBatch` (16×64B) | 558.9 | 0 | 0 |
-| `BenchmarkByteRingMPSCPushPop` (64B) | 97.43 | 0 | 0 |
-| `BenchmarkByteRingMPMCPushPop` (64B) | 105.3 | 0 | 0 |
-| `BenchmarkRingSPSCNormalZeroCopy` (`Reserve`+`Peek`) | 34.99 | 0 | 0 |
-| `BenchmarkRingMPMCZeroCopy` (`Reserve`+`Peek`) | 94.45 | 0 | 0 |
-| `BenchmarkByteRingSPSCZeroCopy` (`Reserve`+`Peek`) | 85.09 | 0 | 0 |
-| `BenchmarkByteRingMPSCZeroCopy` (`Reserve`+`Peek`) | 166.1 | 0 | 0 |
-| `BenchmarkByteRingMPMCZeroCopy` (`Reserve`+`Peek`) | 172.5 | 0 | 0 |
+| `BenchmarkObjectReset` | 33.21 | 0 | 0 |
+| `BenchmarkRingSPSCNormalSingle` | 66.84 | 0 | 0 |
+| `BenchmarkRingSPSCNormalBatch` (32 items) | 108.5 | 0 | 0 |
+| `BenchmarkRingSPSCOverwrite` | 133.8 | 0 | 0 |
+| `BenchmarkRingMPMCSingle` | 120.4 | 0 | 0 |
+| `BenchmarkRingMPMCPadded` | 119.8 | 0 | 0 |
+| `BenchmarkRingMPMCBatch` (32 items) | 1640 | 0 | 0 |
+| `BenchmarkByteRingSPSCPushPop` (64B) | 96.20 | 0 | 0 |
+| `BenchmarkByteRingSPSCConsumeBatch` (16×64B) | 1017 | 0 | 0 |
+| `BenchmarkByteRingMPSCPushPop` (64B) | 194.7 | 0 | 0 |
+| `BenchmarkByteRingMPMCPushPop` (64B) | 151.5 | 0 | 0 |
+| `BenchmarkRingSPSCNormalZeroCopy` (`Reserve`+`Peek`) | 120.5 | 0 | 0 |
+| `BenchmarkRingMPMCZeroCopy` (`Reserve`+`Peek`) | 179.5 | 0 | 0 |
+| `BenchmarkByteRingSPSCZeroCopy` (`Reserve`+`Peek`) | 206.1 | 0 | 0 |
+| `BenchmarkByteRingMPSCZeroCopy` (`Reserve`+`Peek`) | 292.5 | 0 | 0 |
+| `BenchmarkByteRingMPMCZeroCopy` (`Reserve`+`Peek`) | 250.6 | 0 | 0 |
 
 > Note: Every hot path—single-item, batch, `TryConsumeBatch`, `Object.Reset`, and zero-copy `TryReserve`/`TryPeek` handles across all modes—performs **0 B/op, 0 allocs/op**.
 
 ## Operational Notes
 
 1. **`Close()` vs `Unlink()`**: `Close()` only unmaps the current handle and releases its liveness lock; backing data remains available for live peers and hot restarts. Only call `Unlink()` / `Remove()` after all participating processes have exited to prevent inode split-brain (and on Windows, recreating the same name requires all handles to close first).
-2. **Avoid hot `WithForce(true)` resizing**: Truncating/resizing a file while another process still maps the old size can trigger `SIGBUS` on Unix.
+2. **`WithForce(true)` only applies without live peers**: when a rebuild is needed (size/layout mismatch or corruption) it first verifies no other live handle is attached, otherwise it returns `ErrBusy`, avoiding `SIGBUS` on peers or silently wiped data.
 3. **Docker / Kubernetes `/dev/shm` sizing**: Container defaults are often 64MB. Linux enables `WithPreallocate(true)` (`fallocate`) by default so out-of-space fails immediately with `ENOSPC` instead of causing delayed `SIGBUS`.
 4. **Cross-container sharing**: Share the IPC namespace (`--ipc=container:...`) or mount a shared `emptyDir(medium: Memory)` volume via `WithFinder`.
 5. **Cross-user sharing**: Unix defaults to `0600`. Pass `WithPerm(0660)` explicitly to apply `fchmod` bypassing `umask`.
 6. **Cross-language / mixed 32–64 bit**: Prefer `ByteRing` (fixed-width header with endianness magic check).
+7. **File format version**: `Object[T]` files now carry a 64B header (magic, version, `TypeHash`, size) and the queue header is v2 (new role and MPSC journal fields); files created by older versions must be rebuilt with `WithForce(true)`.
 
 ## Development
 

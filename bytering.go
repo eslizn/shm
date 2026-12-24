@@ -20,39 +20,12 @@ const (
 // ByteRing is a cross-process, lock-free byte-message ring queue backed by shared memory.
 // NewByteRing takes total data bufferBytes so switching ModeSPSC, ModeMPSC, and ModeMPMC
 // only requires changing WithMode.
+//
+// With autoRecover (the default), the SPSC producer/consumer roles and the MPSC consumer role are
+// exclusive across attached handles (see Ring); other handles get ErrRoleTaken.
 type ByteRing struct {
-	region   *Region
-	hdr      *ringHeader
-	worker   *workerHandle
-	dataBase unsafe.Pointer
-	dataBuf  []byte
-	dataLen  uint64
-
-	mode        RingMode
-	overwrite   bool
-	paddedSlots bool
-	fixedSlot   bool
-	autoRecover bool
-	recoveryCfg RecoveryConfig
-	backoffCfg  BackoffConfig
-
-	// Variable-length modes (SPSC normal, MPSC): cap is bufferBytes, mask = cap - 1.
-	// Fixed-slot modes (SPSC+Overwrite, MPMC): cap is slotCount, mask = cap - 1.
-	cap        uint64
-	mask       uint64
-	maxMsgSize int
-	slotStride uint64
-
-	// SPSC local caches & re-entrancy guards.
-	cachedHead uint64
-	cachedTail uint64
-	reserved   bool
-	pinned     bool
-
-	prodRecovery recoveryTracker
-	consRecovery recoveryTracker
-
-	closed atomic.Bool
+	ringCore
+	dataBuf []byte
 }
 
 // WriteReservation represents a zero-copy contiguous write buffer inside a ByteRing.
@@ -82,16 +55,8 @@ func (w *WriteReservation) Commit() error {
 	if w == nil || w.ring == nil {
 		return nil
 	}
-	b := w.ring
-	pos := w.pos
 	n := len(w.buf)
-	w.ring = nil
-	w.buf = nil
-	if b.closed.Load() {
-		return ErrClosed
-	}
-	b.commitReservation(pos, n, n)
-	return nil
+	return w.finish(n, n)
 }
 
 // CommitLen publishes the first n bytes (0 <= n <= len(Bytes())) of this reservation.
@@ -104,14 +69,19 @@ func (w *WriteReservation) CommitLen(n int) error {
 	if n < 0 || n > reserved {
 		return errCommitLenOutOfRange(n, reserved)
 	}
+	return w.finish(reserved, n)
+}
+
+func (w *WriteReservation) finish(reserved, n int) error {
 	b := w.ring
 	pos := w.pos
 	w.ring = nil
 	w.buf = nil
-	if b.closed.Load() {
+	if !b.enter(&b.prod) {
 		return ErrClosed
 	}
 	b.commitReservation(pos, reserved, n)
+	b.exit(&b.prod)
 	return nil
 }
 
@@ -125,10 +95,11 @@ func (w *WriteReservation) Cancel() {
 	reserved := len(w.buf)
 	w.ring = nil
 	w.buf = nil
-	if b.closed.Load() {
+	if !b.enter(&b.prod) {
 		return
 	}
 	b.cancelReservation(pos, reserved)
+	b.exit(&b.prod)
 }
 
 // ReadView represents a zero-copy pinned contiguous message inside a ByteRing.
@@ -162,10 +133,11 @@ func (r *ReadView) Release() {
 	pos := r.pos
 	r.ring = nil
 	r.buf = nil
-	if b.closed.Load() {
+	if !b.enter(&b.cons) {
 		return
 	}
 	b.releaseView(pos)
+	b.exit(&b.cons)
 }
 
 //go:noinline
@@ -196,10 +168,10 @@ func floorPowerOfTwo(v uint64) uint64 {
 
 func computeByteRingSpec(bufferBytes uint64, opt *ringOptions) (ringSpec, bool, error) {
 	if opt.mode != ModeSPSC && opt.mode != ModeMPSC && opt.mode != ModeMPMC {
-		return ringSpec{}, false, fmt.Errorf("%w: invalid ring mode %s", ErrInvalidSize, opt.mode)
+		return ringSpec{}, false, fmt.Errorf("%w: invalid ring mode %s", ErrInvalidOption, opt.mode)
 	}
 	if opt.overwrite && opt.mode != ModeSPSC {
-		return ringSpec{}, false, fmt.Errorf("%w: WithOverwrite is only supported in ModeSPSC", ErrInvalidSize)
+		return ringSpec{}, false, fmt.Errorf("%w: WithOverwrite is only supported in ModeSPSC", ErrInvalidOption)
 	}
 
 	fixedSlot := opt.mode == ModeMPMC || (opt.mode == ModeSPSC && opt.overwrite)
@@ -262,7 +234,9 @@ func computeByteRingSpec(bufferBytes uint64, opt *ringOptions) (ringSpec, bool, 
 			mode:       opt.mode,
 			flags:      flags,
 			maxWorkers: opt.recoveryCfg.MaxWorkers,
-			capacity:   bufferBytes,
+			// Fixed-slot layouts are fully determined by slotCount; recording the requested
+			// bufferBytes would make attaching with a different (but equivalent) size fail.
+			capacity:   slotCount,
 			slotCount:  slotCount,
 			elemSize:   uint64(maxMsg),
 			elemAlign:  8,
@@ -274,7 +248,7 @@ func computeByteRingSpec(bufferBytes uint64, opt *ringOptions) (ringSpec, bool, 
 
 	// Variable-length modes (SPSC normal / MPSC).
 	if opt.slotCountSet {
-		return ringSpec{}, false, fmt.Errorf("%w: WithSlotCount is only valid in fixed-slot ByteRing modes (ModeMPMC or ModeSPSC+Overwrite)", ErrInvalidSize)
+		return ringSpec{}, false, fmt.Errorf("%w: WithSlotCount is only valid in fixed-slot ByteRing modes (ModeMPMC or ModeSPSC+Overwrite)", ErrInvalidOption)
 	}
 
 	var minBytes, hdrSize uint64
@@ -411,101 +385,28 @@ func openByteRingWithOptions(bufferBytes uint64, opt *ringOptions) (*ByteRing, e
 	if err != nil {
 		return nil, err
 	}
-	path := opt.finder(opt.name)
-
 	capVal := spec.capacity
 	if fixedSlot {
 		capVal = spec.slotCount
 	}
-	dataLen := spec.totalSize - spec.dataOffset
-
-	b := &ByteRing{
-		mode:         opt.mode,
-		overwrite:    opt.overwrite,
-		paddedSlots:  opt.paddedSlots,
-		fixedSlot:    fixedSlot,
-		autoRecover:  opt.autoRecover,
-		recoveryCfg:  opt.recoveryCfg,
-		backoffCfg:   opt.backoffCfg,
-		cap:          capVal,
-		mask:         capVal - 1,
-		maxMsgSize:   int(spec.elemSize),
-		slotStride:   spec.slotStride,
-		dataLen:      dataLen,
-		prodRecovery: newRecoveryTracker(opt.autoRecover, opt.recoveryCfg),
-		consRecovery: newRecoveryTracker(opt.autoRecover, opt.recoveryCfg),
-	}
-
-	reg, err := openRegionWithInit(path, int64(spec.totalSize), &opt.regionOptions, opt.autoRecover, func(data []byte, created *bool, lk fileLock) error {
-		needInit := *created
-		if !needInit {
-			hdr, vErr := validateHeaderIntegrity(data, int64(spec.totalSize), spec.magic)
-			if vErr == nil {
-				vErr = validateHeaderMatch(hdr, spec)
-			}
-			if vErr != nil {
-				if !opt.force {
-					return vErr
-				}
-				needInit = true
-				*created = true
-			}
-		}
-
-		hdr := headerAt(data)
-		b.hdr = hdr
-		b.dataBuf = data[spec.dataOffset:]
-		b.dataBase = unsafe.Pointer(&b.dataBuf[0])
-
-		if needInit {
-			clear(data)
-			writeHeaderMeta(data, spec)
-			b.initSlots()
-			hdr.State.Store(ringStateReady)
-		}
-
-		var coldRepair func() uint64
-		if !needInit && opt.autoRecover {
-			coldRepair = b.coldRepair
-		}
-		wh, err := registerWorker(hdr, data, lk, spec.maxWorkers, opt.autoRecover, coldRepair)
-		if err != nil {
-			return err
-		}
-		b.worker = wh
-		return nil
-	})
-	if err != nil {
+	b := &ByteRing{}
+	b.initCore(opt, capVal, spec.slotStride, int(spec.elemSize), fixedSlot)
+	if err := b.open(opt.finder(opt.name), spec, opt, b.coldRepair); err != nil {
 		return nil, err
 	}
-	b.region = reg
+	b.dataBuf = unsafe.Slice((*byte)(b.dataBase), int(b.dataLen))
 	return b, nil
 }
 
-func (b *ByteRing) initSlots() {
-	if !b.fixedSlot {
-		return
-	}
-	for i := uint64(0); i < b.cap; i++ {
-		base := unsafe.Add(b.dataBase, int(i*b.slotStride))
-		if b.mode == ModeMPMC {
-			atomic.StoreUint64(slotSeqPtr(base), 2*i)
-		} else {
-			atomic.StoreUint64(slotSeqPtr(base), i*4+slotStateFree)
-		}
-		atomic.StoreUint64(slotOwnerPtr(base), 0)
-	}
-}
-
-func (b *ByteRing) coldRepair() uint64 {
-	if b.mode == ModeMPMC {
-		return b.coldRepairMPMC()
+func (b *ByteRing) coldRepair(table []workerEntry) uint64 {
+	if b.fixedSlot {
+		return b.coldRepairFixed()
 	}
 	if b.mode == ModeMPSC {
-		return b.coldRepairMPSC()
-	}
-	if b.overwrite {
-		return b.coldRepairSPSCOverwrite()
+		if b.dataBuf == nil {
+			b.dataBuf = unsafe.Slice((*byte)(b.dataBase), int(b.dataLen))
+		}
+		return b.coldRepairMPSC(table)
 	}
 	return 0
 }
@@ -520,22 +421,34 @@ func (b *ByteRing) MaxMessageSize() int {
 
 // TryPush writes msg into the ring without blocking. Supports 0-byte empty messages.
 func (b *ByteRing) TryPush(msg []byte) error {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.prod) {
 		return ErrClosed
 	}
+	err := b.pushOne(msg)
+	b.exit(&b.prod)
+	return err
+}
+
+func (b *ByteRing) pushOne(msg []byte) error {
 	if len(msg) > b.maxMsgSize {
 		return errMessageTooLarge(len(msg), b.maxMsgSize)
 	}
-	if b.mode == ModeMPMC {
+	if b.mode == ModeSPSC && !b.overwrite {
+		return b.tryPushSPSCNormal(msg)
+	}
+	return b.pushSlow(msg)
+}
+
+//go:noinline
+func (b *ByteRing) pushSlow(msg []byte) error {
+	switch {
+	case b.mode == ModeMPMC:
 		return b.tryPushMPMC(msg)
-	}
-	if b.mode == ModeMPSC {
+	case b.mode == ModeMPSC:
 		return b.tryPushMPSC(msg)
-	}
-	if b.overwrite {
+	default:
 		return b.tryPushSPSCOverwrite(msg)
 	}
-	return b.tryPushSPSCNormal(msg)
 }
 
 // Push writes msg into the ring, backing off adaptively until space is available or ctx is cancelled.
@@ -548,7 +461,6 @@ func (b *ByteRing) Push(ctx context.Context, msg []byte) error {
 	for {
 		err := b.TryPush(msg)
 		if err == nil {
-			bo.reset()
 			return nil
 		}
 		if !errors.Is(err, ErrFull) && !errors.Is(err, ErrSlotPinned) {
@@ -561,11 +473,12 @@ func (b *ByteRing) Push(ctx context.Context, msg []byte) error {
 }
 
 // TryPushBatch writes as many messages from msgs as currently fit.
-// Returns the count written and any non-ErrFull error (such as ErrMessageTooLarge on the first item).
+// Returns the count written and any non-ErrFull error (such as ErrMessageTooLarge).
 func (b *ByteRing) TryPushBatch(msgs [][]byte) (int, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.prod) {
 		return 0, ErrClosed
 	}
+	defer b.exit(&b.prod)
 	if len(msgs) == 0 {
 		return 0, nil
 	}
@@ -574,7 +487,7 @@ func (b *ByteRing) TryPushBatch(msgs [][]byte) (int, error) {
 	}
 	written := 0
 	for i := range msgs {
-		if err := b.TryPush(msgs[i]); err != nil {
+		if err := b.pushOne(msgs[i]); err != nil {
 			if errors.Is(err, ErrFull) || errors.Is(err, ErrSlotPinned) {
 				return written, nil
 			}
@@ -586,21 +499,34 @@ func (b *ByteRing) TryPushBatch(msgs [][]byte) (int, error) {
 }
 
 // TryPop reads the next message into dst and returns dst[:n].
-// If len(dst) is smaller than the message length, ErrBufferTooSmall is returned and the message is NOT consumed.
+// If len(dst) is smaller than the message length, ErrBufferTooSmall is returned and the message
+// is NOT consumed (in every mode). A stored length exceeding MaxMessageSize (shared memory
+// corruption) yields ErrCorrupted.
 func (b *ByteRing) TryPop(dst []byte) ([]byte, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.cons) {
 		return nil, ErrClosed
 	}
-	if b.mode == ModeMPMC {
+	var out []byte
+	var err error
+	if b.mode == ModeSPSC && !b.overwrite {
+		out, err = b.tryPopSPSCNormal(dst)
+	} else {
+		out, err = b.popSlow(dst)
+	}
+	b.exit(&b.cons)
+	return out, err
+}
+
+//go:noinline
+func (b *ByteRing) popSlow(dst []byte) ([]byte, error) {
+	switch {
+	case b.mode == ModeMPMC:
 		return b.tryPopMPMC(dst)
-	}
-	if b.mode == ModeMPSC {
+	case b.mode == ModeMPSC:
 		return b.tryPopMPSC(dst)
-	}
-	if b.overwrite {
+	default:
 		return b.tryPopSPSCOverwrite(dst)
 	}
-	return b.tryPopSPSCNormal(dst)
 }
 
 // Pop reads the next message into dst, blocking adaptively until available or ctx is cancelled.
@@ -613,7 +539,6 @@ func (b *ByteRing) Pop(ctx context.Context, dst []byte) ([]byte, error) {
 	for {
 		out, err := b.TryPop(dst)
 		if err == nil {
-			bo.reset()
 			return out, nil
 		}
 		if !errors.Is(err, ErrEmpty) {
@@ -648,7 +573,6 @@ func (b *ByteRing) PopAlloc(ctx context.Context) ([]byte, error) {
 	for {
 		out, err := b.TryPopAlloc()
 		if err == nil {
-			bo.reset()
 			return out, nil
 		}
 		if !errors.Is(err, ErrEmpty) {
@@ -683,11 +607,14 @@ func (b *ByteRing) TryPopBatch(maxCount int) ([][]byte, error) {
 }
 
 // TryConsumeBatch invokes fn on up to maxCount messages directly in shared memory (zero heap allocation).
-// Returning false from fn stops iteration after releasing the current message.
+// Returning false from fn stops iteration after releasing the current message. If fn panics, the
+// message being processed is released (consumed) and the ring stays consistent before the panic
+// propagates. Iteration also stops early once the ring is closed.
 func (b *ByteRing) TryConsumeBatch(maxCount int, fn func(msg []byte) bool) (int, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.cons) {
 		return 0, ErrClosed
 	}
+	defer b.exit(&b.cons)
 	if maxCount <= 0 || fn == nil {
 		return 0, nil
 	}
@@ -695,43 +622,15 @@ func (b *ByteRing) TryConsumeBatch(maxCount int, fn func(msg []byte) bool) (int,
 		return b.tryConsumeBatchSPSCNormal(maxCount, fn)
 	}
 	consumed := 0
-	for consumed < maxCount {
-		var keepGoing bool
-		switch {
-		case b.mode == ModeMPMC:
-			h, idx, ok := b.claimReadMPMC()
-			if !ok {
+	for consumed < maxCount && !b.closed.Load() {
+		v, err := b.peekSlow()
+		if err != nil {
+			if errors.Is(err, ErrEmpty) {
 				return consumed, nil
 			}
-			base := b.slotBase(idx)
-			n := int(atomic.LoadUint32(byteSlotLenPtr(base)))
-			keepGoing = fn(byteSlotPayload(base, n))
-			b.releaseReadMPMC(h, idx)
-		case b.mode == ModeMPSC:
-			if b.pinned {
-				return consumed, ErrAlreadyPinned
-			}
-			nextHead, frameOff, frameSize, payload, ok := b.nextMPSCRead()
-			if !ok {
-				return consumed, nil
-			}
-			b.pinned = true
-			keepGoing = fn(payload)
-			b.releaseReadMPSC(nextHead, frameOff, frameSize)
-		case b.overwrite:
-			h, idx, err := b.claimReadSPSCOverwrite()
-			if err != nil {
-				if errors.Is(err, ErrEmpty) {
-					return consumed, nil
-				}
-				return consumed, err
-			}
-			base := b.slotBase(idx)
-			n := int(*byteSlotLenPtr(base))
-			b.pinned = true
-			keepGoing = fn(byteSlotPayload(base, n))
-			b.releaseReadSPSCOverwrite(h, idx)
+			return consumed, err
 		}
+		keepGoing := b.consumeView(&v, fn)
 		consumed++
 		if !keepGoing {
 			break
@@ -740,21 +639,32 @@ func (b *ByteRing) TryConsumeBatch(maxCount int, fn func(msg []byte) bool) (int,
 	return consumed, nil
 }
 
+// consumeView runs fn on a pinned view and always releases it, even if fn panics.
+func (b *ByteRing) consumeView(v *ReadView, fn func(msg []byte) bool) bool {
+	pos := v.pos
+	defer b.releaseView(pos)
+	return fn(v.buf)
+}
+
 // TryReserve reserves a contiguous payload slice of size bytes for zero-copy writing.
 func (b *ByteRing) TryReserve(size int) (WriteReservation, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.prod) {
 		return WriteReservation{}, ErrClosed
 	}
-	if size < 0 {
-		return WriteReservation{}, errNegativeReserveSize(size)
+	var w WriteReservation
+	var err error
+	switch {
+	case size < 0:
+		err = errNegativeReserveSize(size)
+	case size > b.maxMsgSize:
+		err = errMessageTooLarge(size, b.maxMsgSize)
+	case b.mode == ModeSPSC && !b.overwrite:
+		w, err = b.tryReserveSPSCNormal(size)
+	default:
+		w, err = b.tryReserveSlow(size)
 	}
-	if size > b.maxMsgSize {
-		return WriteReservation{}, errMessageTooLarge(size, b.maxMsgSize)
-	}
-	if b.mode == ModeSPSC && !b.overwrite {
-		return b.tryReserveSPSCNormal(size)
-	}
-	return b.tryReserveSlow(size)
+	b.exit(&b.prod)
+	return w, err
 }
 
 //go:noinline
@@ -778,7 +688,6 @@ func (b *ByteRing) Reserve(ctx context.Context, size int) (WriteReservation, err
 	for {
 		w, err := b.TryReserve(size)
 		if err == nil {
-			bo.reset()
 			return w, nil
 		}
 		if !errors.Is(err, ErrFull) && !errors.Is(err, ErrSlotPinned) {
@@ -792,17 +701,22 @@ func (b *ByteRing) Reserve(ctx context.Context, size int) (WriteReservation, err
 
 // TryPeek pins the next readable message for zero-copy reading without blocking.
 func (b *ByteRing) TryPeek() (ReadView, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil || !b.enter(&b.cons) {
 		return ReadView{}, ErrClosed
 	}
+	var v ReadView
+	var err error
 	if b.mode == ModeSPSC && !b.overwrite {
-		return b.tryPeekSPSCNormal()
+		v, err = b.tryPeekSPSCNormal()
+	} else {
+		v, err = b.peekSlow()
 	}
-	return b.tryPeekSlow()
+	b.exit(&b.cons)
+	return v, err
 }
 
 //go:noinline
-func (b *ByteRing) tryPeekSlow() (ReadView, error) {
+func (b *ByteRing) peekSlow() (ReadView, error) {
 	if b.mode == ModeMPMC {
 		return b.tryPeekMPMC()
 	}
@@ -822,7 +736,6 @@ func (b *ByteRing) Peek(ctx context.Context) (ReadView, error) {
 	for {
 		v, err := b.TryPeek()
 		if err == nil {
-			bo.reset()
 			return v, nil
 		}
 		if !errors.Is(err, ErrEmpty) {
@@ -836,7 +749,7 @@ func (b *ByteRing) Peek(ctx context.Context) (ReadView, error) {
 
 func (b *ByteRing) commitReservation(pos uint64, reservedSize, n int) {
 	if b.mode == ModeSPSC && !b.overwrite {
-		b.reserved = false
+		b.prod.busy = false
 		actualFrameSize := alignUp(spscFrameHdrSize+uint64(n), 8)
 		*spscHdrPtr(b.dataBase, pos&b.mask) = packSPSCFrame(spscStateReady, uint32(n))
 		b.hdr.Tail.Store(pos + actualFrameSize)
@@ -847,37 +760,38 @@ func (b *ByteRing) commitReservation(pos uint64, reservedSize, n int) {
 
 //go:noinline
 func (b *ByteRing) commitReservationSlow(pos uint64, reservedSize, n int) {
-	if b.mode == ModeMPMC {
-		b.commitWriteMPMC(pos, pos&b.mask, n)
-	} else if b.mode == ModeMPSC {
+	switch {
+	case b.mode == ModeMPMC:
+		base := b.slotBase(pos & b.mask)
+		setByteSlotLen(base, n)
+		b.commitMPMC(pos, base)
+	case b.mode == ModeMPSC:
 		b.commitWriteMPSC(pos, reservedSize, n)
-	} else {
-		b.commitWriteSPSCOverwrite(pos, pos&b.mask, n)
+	default:
+		base := b.slotBase(pos & b.mask)
+		setByteSlotLen(base, n)
+		b.prod.busy = false
+		b.commitOW(pos, base)
 	}
 }
 
 func (b *ByteRing) cancelReservation(pos uint64, reservedSize int) {
-	if b.mode == ModeSPSC && !b.overwrite {
-		b.reserved = false
-		return
-	}
-	b.cancelReservationSlow(pos, reservedSize)
-}
-
-//go:noinline
-func (b *ByteRing) cancelReservationSlow(pos uint64, reservedSize int) {
-	if b.mode == ModeMPMC {
-		b.cancelWriteMPMC(pos, pos&b.mask)
-	} else if b.mode == ModeMPSC {
+	switch {
+	case b.mode == ModeSPSC && !b.overwrite:
+		b.prod.busy = false
+	case b.mode == ModeMPMC:
+		b.cancelMPMC(pos, b.slotBase(pos&b.mask))
+	case b.mode == ModeMPSC:
 		b.cancelWriteMPSC(pos, reservedSize)
-	} else {
-		b.cancelWriteSPSCOverwrite(pos, pos&b.mask)
+	default:
+		b.prod.busy = false
+		b.cancelOW(pos, b.slotBase(pos&b.mask))
 	}
 }
 
 func (b *ByteRing) releaseView(pos uint64) {
 	if b.mode == ModeSPSC && !b.overwrite {
-		b.pinned = false
+		b.cons.busy = false
 		b.hdr.Head.Store(pos)
 		return
 	}
@@ -886,101 +800,74 @@ func (b *ByteRing) releaseView(pos uint64) {
 
 //go:noinline
 func (b *ByteRing) releaseViewSlow(pos uint64) {
-	if b.mode == ModeMPMC {
-		b.releaseReadMPMC(pos, pos&b.mask)
-	} else if b.mode == ModeMPSC {
+	switch {
+	case b.mode == ModeMPMC:
+		b.releaseMPMC(pos, b.slotBase(pos&b.mask))
+	case b.mode == ModeMPSC:
 		b.releaseReadMPSCFromView(pos)
-	} else {
-		b.releaseReadSPSCOverwrite(pos, pos&b.mask)
+	default:
+		b.cons.busy = false
+		b.releaseOW(pos, b.slotBase(pos&b.mask))
 	}
 }
 
-// Recover explicitly scans for slots/frames stranded by dead workers and repairs them lock-free.
+// Recover explicitly scans for slots, frames, and roles stranded by dead workers and repairs them.
 func (b *ByteRing) Recover() (int, error) {
-	if b == nil || b.closed.Load() {
+	if b == nil {
 		return 0, ErrClosed
 	}
-	if !b.autoRecover || b.worker == nil {
-		return 0, nil
+	var extra func() uint64
+	if b.mode == ModeMPSC {
+		extra = b.recoverOnlineMPSC
 	}
-	var n uint64
-	if b.mode == ModeMPMC {
-		n = b.recoverOnlineMPMC()
-	} else if b.mode == ModeMPSC {
-		n = b.recoverOnlineMPSC()
-	} else if b.overwrite {
-		n = b.recoverOnlineSPSCOverwrite()
-	}
-	b.worker.clearDeadWorkerTokens()
-	return int(n), nil
+	return b.recoverNow(extra)
 }
 
-// Stats returns a point-in-time snapshot of ByteRing metrics.
+// Stats returns a point-in-time snapshot of ByteRing metrics (no system calls).
+// It is safe to call on a nil or closed ByteRing (only static fields are filled in then).
 func (b *ByteRing) Stats() RingStats {
-	if b == nil || b.closed.Load() {
-		return RingStats{Mode: b.mode, Overwrite: b.overwrite, MaxMessageSize: b.maxMsgSize}
+	if b == nil {
+		return RingStats{}
 	}
-	h := b.hdr.Head.Load()
-	t := b.hdr.Tail.Load()
-	var length uint64
-	if t > h {
-		length = t - h
-		if length > b.cap {
-			length = b.cap
-		}
-	}
-	return RingStats{
-		Len:            length,
-		Cap:            b.cap,
-		Head:           h,
-		Tail:           t,
-		Dropped:        b.hdr.Dropped.Load(),
-		Recovered:      b.hdr.Recovered.Load(),
-		ActiveWorkers:  b.worker.activeWorkers(),
-		Mode:           b.mode,
-		Overwrite:      b.overwrite,
-		MaxMessageSize: b.maxMsgSize,
-	}
+	return b.stats()
 }
 
-// Reset clears queue cursors, counters, and data area while preserving the shared header and WorkerTable.
+// ActiveWorkers returns the number of live handles attached to the ring (probes kernel locks).
+// It returns 0 when crash recovery is disabled.
+func (b *ByteRing) ActiveWorkers() (int, error) {
+	if b == nil {
+		return 0, ErrClosed
+	}
+	return b.activeWorkers()
+}
+
+// Reset discards all queued messages and clears counters and the data area, preserving the shared
+// header and WorkerTable. Cursors stay monotonic (Head is moved to Tail), so other attached handles
+// remain valid. It must not race with in-flight producers/consumers, and fails with
+// ErrAlreadyReserved/ErrAlreadyPinned while this handle holds a reservation or view.
 func (b *ByteRing) Reset() error {
-	if b == nil || b.closed.Load() {
+	if b == nil {
 		return ErrClosed
 	}
-	b.hdr.Head.Store(0)
-	b.hdr.Tail.Store(0)
-	b.hdr.Dropped.Store(0)
-	b.hdr.Recovered.Store(0)
-	b.cachedHead = 0
-	b.cachedTail = 0
-	b.reserved = false
-	b.pinned = false
-	b.prodRecovery.reset()
-	b.consRecovery.reset()
-	clear(b.dataBuf)
-	b.initSlots()
-	return nil
+	return b.resetDrain()
 }
 
 // Flush synchronously persists dirty pages to the backing file.
 func (b *ByteRing) Flush() error {
-	if b == nil || b.closed.Load() {
+	if b == nil {
 		return ErrClosed
 	}
-	return b.region.Flush()
+	return b.flush()
 }
 
-// Close unregisters this worker's kernel liveness lock and unmaps the shared memory (idempotent).
+// Close releases this handle's roles, unregisters its kernel liveness lock and unmaps the shared
+// memory (idempotent). If operations are still in flight on other goroutines, unmapping is deferred
+// until the last one returns; those and all later operations fail with ErrClosed.
 func (b *ByteRing) Close() error {
 	if b == nil {
 		return nil
 	}
-	if !b.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	b.worker.unregister()
-	return b.region.Close()
+	return b.close()
 }
 
 // Unlink removes the backing shared memory file.
@@ -1017,4 +904,9 @@ func byteSlotFlagsPtr(base unsafe.Pointer) *uint32 {
 
 func byteSlotPayload(base unsafe.Pointer, size int) []byte {
 	return unsafe.Slice((*byte)(unsafe.Add(base, byteSlotPayloadOff)), size)
+}
+
+func setByteSlotLen(base unsafe.Pointer, n int) {
+	*byteSlotFlagsPtr(base) = 0
+	atomic.StoreUint32(byteSlotLenPtr(base), uint32(n))
 }

@@ -477,13 +477,17 @@ func TestCrashRecoveryOnlineAndCold(t *testing.T) {
 		_ = cmd.Wait()
 
 		// Queue is NOT full (2 of 4); a new consumer attaching while producer stays live
-		// must automatically recover the dead consumer's Reading slot and read 22.
+		// must automatically recover the dead consumer's Reading slot. The pinned message was
+		// never released, so it is redelivered (at-least-once): 11 then 22.
 		c2, err := AttachRing[uint64](WithName("cr-spsc-ow-c2c"), WithFinder(finder))
 		require.NoError(t, err)
 		defer func() { require.NoError(t, c2.Close()) }()
 		defer func() { require.NoError(t, r.Close()) }()
 
 		v, err := c2.Pop(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(11), v)
+		v, err = c2.Pop(ctx)
 		require.NoError(t, err)
 		require.Equal(t, uint64(22), v)
 		require.GreaterOrEqual(t, c2.Stats().Recovered, uint64(1))
